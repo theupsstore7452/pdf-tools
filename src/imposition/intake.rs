@@ -76,8 +76,9 @@ impl OrientationNormalization {
         if self.identities.is_empty() {
             return Ok(());
         }
-        let mut document = Document::load(path)
-            .map_err(|e| AppError::bad_request_cause("could not read prepared artwork", e))?;
+        let mut document = Document::load(path).map_err(|e| {
+            AppError::bad_request_cause(crate::documents::lopdf_open_error_message(&e), e)
+        })?;
         self.tag_document(&mut document)?;
         document
             .save(path)
@@ -88,8 +89,9 @@ impl OrientationNormalization {
         if self.identities.is_empty() {
             return Ok(file);
         }
-        let mut document = Document::load_mem(&file.bytes)
-            .map_err(|e| AppError::bad_request_cause("could not read prepared artwork", e))?;
+        let mut document = Document::load_mem(&file.bytes).map_err(|e| {
+            AppError::bad_request_cause(crate::documents::lopdf_open_error_message(&e), e)
+        })?;
         self.tag_document(&mut document)?;
         let mut bytes = Vec::new();
         document
@@ -103,12 +105,14 @@ impl OrientationNormalization {
     fn tag_document(&self, document: &mut Document) -> AppResult<()> {
         let pages = document.get_pages();
         if pages.len() != self.identities.len() {
-            return Err(AppError::bad_request("prepared artwork page count changed"));
+            return Err(AppError::invalid_request(
+                "prepared artwork page count changed",
+            ));
         }
         for (id, (filename, number, assumed)) in pages.into_values().zip(&self.identities) {
-            let page = document
-                .get_dictionary_mut(id)
-                .map_err(|e| AppError::bad_request_cause("invalid source page", e))?;
+            let page = document.get_dictionary_mut(id).map_err(|e| {
+                AppError::bad_request_cause(crate::documents::unreadable_pdf_message(None), e)
+            })?;
             page.set(
                 "PdfToolsSourceFilename",
                 lopdf::Object::string_literal(filename.as_bytes().to_vec()),
@@ -124,19 +128,28 @@ pub(crate) fn normalize_staged_imposition_geometry(
     files: &[StagedArtworkPdf],
 ) -> AppResult<OrientationNormalization> {
     if files.is_empty() {
-        return Err(AppError::bad_request("no artwork files to impose"));
+        return Err(AppError::bad_request(
+            "Add at least one PDF, PNG, or JPEG file.",
+        ));
     }
     let mut result = OrientationNormalization::default();
     for file in files {
         let document = Document::load(file.upload.path()).map_err(|e| {
             AppError::bad_request_cause(
-                format!("could not inspect `{}`", file.upload.filename()),
+                crate::documents::lopdf_open_error_message_for(&e, file.upload.filename()),
                 e,
             )
         })?;
         let pages = document.get_pages();
         if pages.is_empty() {
-            return Err(AppError::bad_request("source PDF has no pages"));
+            let name = crate::error::file_label(file.upload.filename());
+            return Err(AppError::bad_request(
+                if document.trailer.get(b"Encrypt").is_ok() || document.was_encrypted() {
+                    format!("{name} is password-protected. Remove the password, then add it again.")
+                } else {
+                    format!("{name} has no pages. Add a different file.")
+                },
+            ));
         }
         if file
             .page_identities
@@ -144,19 +157,22 @@ pub(crate) fn normalize_staged_imposition_geometry(
             .is_some_and(|ids| ids.len() != pages.len())
         {
             return Err(AppError::bad_request(
-                "source image identities do not match pages",
+                "The artwork changed while it was being prepared. Add the files again.",
             ));
         }
         if result.identities.len().saturating_add(pages.len()) > MAX_SOURCE_PDF_PAGES {
             return Err(AppError::payload_too_large(
-                "source PDFs contain too many pages",
+                crate::documents::too_many_source_pages(),
             ));
         }
         for (number, id) in pages {
             let (filename, local_page) = file.page_identity(number as usize);
             source_page_geometry_with_bleed(&document, id, None).map_err(|e| {
                 AppError::bad_request_cause(
-                    format!("could not inspect `{filename}` page {local_page}"),
+                    format!(
+                        "Page {local_page} of {} could not be read. Export the file again and retry.",
+                        crate::error::file_label(filename)
+                    ),
                     e,
                 )
             })?;

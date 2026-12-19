@@ -77,8 +77,20 @@ pub(crate) fn validate_download_size(size: usize, max_bytes: Option<usize>) -> A
 
 fn download_limit_error(max_bytes: usize) -> AppError {
     AppError::payload_too_large(format!(
-        "generated download exceeds the configured {max_bytes}-byte limit"
+        "The finished file would be larger than this server allows ({}). Choose fewer pages or files.",
+        human_size(max_bytes)
     ))
+}
+
+fn human_size(bytes: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    if bytes >= MIB {
+        format!("{} MB", bytes / MIB)
+    } else if bytes == 1 {
+        "1 byte".to_string()
+    } else {
+        format!("{bytes} bytes")
+    }
 }
 
 pub(crate) struct BoundedBytes {
@@ -178,7 +190,7 @@ mod tests {
         let error = validate_download_size(513, Some(512)).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "generated download exceeds the configured 512-byte limit"
+            "The finished file would be larger than this server allows (512 bytes). Choose fewer pages or files."
         );
     }
 

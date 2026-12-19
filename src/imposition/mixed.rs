@@ -16,7 +16,7 @@ fn prepare(mut request: LayoutRequest) -> AppResult<(LayoutRequest, Vec<PagePlan
     if request.source_pages.is_empty() {
         let count = request.source_page_count.unwrap_or(1);
         if count == 0 || count > crate::MAX_SOURCE_PDF_PAGES {
-            return Err(AppError::bad_request("invalid source page count"));
+            return Err(AppError::invalid_request("invalid source page count"));
         }
         request.source_pages = vec![
             SourcePage {
@@ -35,7 +35,7 @@ fn prepare(mut request: LayoutRequest) -> AppResult<(LayoutRequest, Vec<PagePlan
             .source_page_count
             .is_some_and(|count| count != request.source_pages.len())
     {
-        return Err(AppError::bad_request(
+        return Err(AppError::invalid_request(
             "sourcePages must match source page count",
         ));
     }
@@ -52,33 +52,33 @@ fn prepare(mut request: LayoutRequest) -> AppResult<(LayoutRequest, Vec<PagePlan
         .is_some_and(|b| !b.is_finite() || !(0.001..=1.0).contains(&b))
     {
         return Err(AppError::bad_request(
-            "source bleed override must be from 0.001 to 1 inch",
+            "PDF bleed per side must be from 0.001 to 1 inch.",
         ));
     }
     if request.sides == Sides::Double && !request.source_pages.len().is_multiple_of(2) {
         return Err(AppError::bad_request(
-            "double-sided imposition requires an even source page count",
+            "Double-sided printing needs an even number of artwork pages: one front and one back per pair.",
         ));
     }
     let mut seen = std::collections::HashSet::new();
     for entry in &request.page_overrides {
         if ![0, 90, 180, 270].contains(&entry.rotation_degrees) {
             return Err(AppError::bad_request(
-                "artwork rotation must be 0, 90, 180, or 270 degrees",
+                "Artwork can only be rotated by 0, 90, 180, or 270 degrees.",
             ));
         }
         if entry.page_number == 0
             || entry.page_number > request.source_pages.len()
             || !seen.insert(entry.page_number)
         {
-            return Err(AppError::bad_request(
+            return Err(AppError::invalid_request(
                 "page overrides must name distinct existing pages",
             ));
         }
     }
     let mut plans = Vec::with_capacity(request.source_pages.len());
     for (index, page) in request.source_pages.iter().enumerate() {
-        super::layout::validate_size(page.source_pdf_size, "source page size")?;
+        super::layout::validate_size(page.source_pdf_size, "artwork page size")?;
         super::layout::validate_source_trim_box(page.source_trim_box, page.source_pdf_size)?;
         // Preview crop boxes can extend past an explicit BleedBox, but must be valid rectangles.
         if let Some(rect) = page.preview_box {
@@ -97,7 +97,7 @@ fn prepare(mut request: LayoutRequest) -> AppResult<(LayoutRequest, Vec<PagePlan
                 || (rect.right - rect.left - rect.width).abs() > 0.01
                 || (rect.top - rect.bottom - rect.height).abs() > 0.01
             {
-                return Err(AppError::bad_request("invalid preview box"));
+                return Err(AppError::invalid_request("invalid preview box"));
             }
         }
         let override_ = request
@@ -110,7 +110,9 @@ fn prepare(mut request: LayoutRequest) -> AppResult<(LayoutRequest, Vec<PagePlan
                 .and_then(|entry| entry.finished_cut_size)
                 .is_none()
         {
-            return Err(AppError::bad_request("image physical size is assumed at 300 DPI; choose a common or explicit finished size"));
+            return Err(AppError::bad_request(
+                "An image has no print size, so 300 DPI was assumed. Enter a finished size.",
+            ));
         }
         let rotation = override_.map_or(0, |entry| entry.rotation_degrees);
         let source_size = page.source_pdf_size;
@@ -173,7 +175,7 @@ fn prepare(mut request: LayoutRequest) -> AppResult<(LayoutRequest, Vec<PagePlan
                     request.finished_cut_size
                 }
             });
-        super::layout::validate_size(finished, "finished cut size")?;
+        super::layout::validate_size(finished, "finished size")?;
         let fit = override_
             .and_then(|entry| entry.artwork_fit)
             .or(request.artwork_fit)
@@ -187,7 +189,7 @@ fn prepare(mut request: LayoutRequest) -> AppResult<(LayoutRequest, Vec<PagePlan
             || !(0.0..=1.0).contains(&fit.position.y)
         {
             return Err(AppError::bad_request(
-                "crop position x and y must be from 0 to 1",
+                "The crop position must stay inside the artwork. Reset the crop and try again.",
             ));
         }
         let scale_x = finished.width / basis.width;
@@ -203,7 +205,7 @@ fn prepare(mut request: LayoutRequest) -> AppResult<(LayoutRequest, Vec<PagePlan
                 || !(0.001..=1.0).contains(&request.created_bleed_amount)
             {
                 return Err(AppError::bad_request(
-                    "created bleed amount must be from 0.001 to 1 inch",
+                    "Added bleed must be from 0.001 to 1 inch.",
                 ));
             }
             bleed = request.created_bleed_amount;
@@ -261,7 +263,7 @@ fn prepare(mut request: LayoutRequest) -> AppResult<(LayoutRequest, Vec<PagePlan
                 || (pair[0].finished_cut_size.height - pair[1].finished_cut_size.height).abs()
                     > 0.0001
             {
-                return Err(AppError::bad_request("duplex front and back finished sizes must match; choose a common finished size or matching page overrides"));
+                return Err(AppError::bad_request("Front and back pages must have the same finished size. Enter one finished size for both."));
             }
         }
     }

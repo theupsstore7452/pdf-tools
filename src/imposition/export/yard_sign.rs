@@ -35,7 +35,7 @@ impl YardSign {
                 })
                 .ok_or_else(|| {
                     AppError::bad_request(format!(
-                        "{name} must be a positive finished size up to 199.5 inches"
+                        "The sign {name} must be more than 0 and at most 199.5 inches."
                     ))
                 })
         }
@@ -46,7 +46,11 @@ impl YardSign {
                 "fit" => Mode::Fit,
                 "fill" => Mode::Fill,
                 "stretch" => Mode::Stretch,
-                _ => return Err(AppError::bad_request("mode must be fit, fill, or stretch")),
+                _ => {
+                    return Err(AppError::invalid_request(
+                        "mode must be fit, fill, or stretch",
+                    ))
+                }
             },
         })
     }
@@ -61,11 +65,14 @@ impl YardSign {
         limit: Option<usize>,
         selected: Option<u32>,
     ) -> AppResult<Vec<u8>> {
-        let mut doc = LoDocument::load_mem(source)
-            .map_err(|e| AppError::bad_request_cause("could not read yard sign source", e))?;
+        let mut doc = LoDocument::load_mem(source).map_err(|e| {
+            AppError::bad_request_cause(crate::documents::lopdf_open_error_message(&e), e)
+        })?;
         let pages = doc.get_pages();
         if pages.is_empty() || pages.len() > MAX_SOURCE_PDF_PAGES {
-            return Err(AppError::bad_request("invalid yard sign source page count"));
+            return Err(AppError::invalid_request(
+                "invalid yard sign source page count",
+            ));
         }
         let (w, h) = (self.width + 2.0 * BLEED, self.height + 2.0 * BLEED);
         let media = vec![0.into(), 0.into(), w.into(), h.into()];
@@ -81,7 +88,7 @@ impl YardSign {
                 pages
                     .get(&number)
                     .copied()
-                    .ok_or_else(|| AppError::bad_request("proof page is out of range"))
+                    .ok_or_else(|| AppError::invalid_request("proof page is out of range"))
             })
             .transpose()?;
         for id in pages
@@ -99,7 +106,7 @@ impl YardSign {
             let matrix = [sx, 0.0, 0.0, sy, (w - sw * sx) / 2.0, (h - sh * sy) / 2.0];
             if !matrix.iter().all(|value| (*value as f32).is_finite()) {
                 return Err(AppError::bad_request(
-                    "source page cannot be scaled to the requested size",
+                    "This page can't be scaled to that sign size. Check the width and height.",
                 ));
             }
             let content = Content {
@@ -113,12 +120,14 @@ impl YardSign {
             .encode()
             .map_err(|e| AppError::internal_cause("could not encode yard sign page", e))?;
             let stream = doc.add_object(Stream::new(Dictionary::new(), content));
-            let page = doc
-                .get_dictionary_mut(id)
-                .map_err(|e| AppError::bad_request_cause("invalid source page", e))?;
+            let page = doc.get_dictionary_mut(id).map_err(|e| {
+                AppError::bad_request_cause(crate::documents::unreadable_pdf_message(None), e)
+            })?;
             let parent = page
                 .get(b"Parent")
-                .map_err(|e| AppError::bad_request_cause("missing page parent", e))?
+                .map_err(|e| {
+                    AppError::bad_request_cause(crate::documents::unreadable_pdf_message(None), e)
+                })?
                 .clone();
             *page = dictionary! {
                 "Type" => "Page", "Parent" => parent,
@@ -133,7 +142,9 @@ impl YardSign {
             // Resolve inherited artwork geometry/resources before detaching the page.
             let root = doc.add_object(dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![Object::Reference(id)] });
             doc.get_dictionary_mut(id)
-                .map_err(|e| AppError::bad_request_cause("invalid source page", e))?
+                .map_err(|e| {
+                    AppError::bad_request_cause(crate::documents::unreadable_pdf_message(None), e)
+                })?
                 .set("Parent", root);
             let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => root });
             doc.trailer.set("Root", catalog);

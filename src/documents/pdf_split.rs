@@ -32,18 +32,20 @@ impl ExtractOutputMode {
             }
             "chunks" => {
                 let chunk_size = chunk_size
-                    .ok_or_else(|| AppError::bad_request("chunkSize is required for chunks"))?
+                    .ok_or_else(|| AppError::invalid_request("chunkSize is required for chunks"))?
                     .parse::<usize>()
-                    .map_err(|_| AppError::bad_request("chunkSize must be a positive integer"))?;
+                    .map_err(|_| {
+                        AppError::bad_request("Enter the pages per file as a whole number.")
+                    })?;
                 if chunk_size == 0 || chunk_size > crate::MAX_SOURCE_PDF_PAGES {
                     return Err(AppError::bad_request(format!(
-                        "chunkSize must be between 1 and {}",
+                        "Pages per file must be from 1 to {}.",
                         crate::MAX_SOURCE_PDF_PAGES
                     )));
                 }
                 Ok(Self::Chunks { chunk_size })
             }
-            _ => Err(AppError::bad_request(
+            _ => Err(AppError::invalid_request(
                 "outputMode must be individual, combined, or chunks",
             )),
         }
@@ -56,7 +58,7 @@ impl ExtractOutputMode {
 
 fn reject_unused_chunk_size(chunk_size: Option<&str>) -> AppResult<()> {
     if chunk_size.is_some() {
-        return Err(AppError::bad_request(
+        return Err(AppError::invalid_request(
             "chunkSize is only valid when outputMode is chunks",
         ));
     }
@@ -93,23 +95,23 @@ pub(crate) fn extract_pdf_pages(
     max_download_bytes: Option<usize>,
 ) -> AppResult<Vec<u8>> {
     let source_name = source_stem(&file.filename);
-    let document = pdf_io::load_pdf(pdfium, file.bytes)?;
+    let document = pdf_io::load_pdf(pdfium, file.bytes, Some(&file.filename))?;
     let page_count = pdf_io::page_count(document.pages().len())?;
     if page_count == 0 {
-        return Err(AppError::bad_request("cannot split a PDF with no pages"));
+        return Err(AppError::bad_request("This PDF has no pages to extract."));
     }
     if page_count > crate::MAX_SOURCE_PDF_PAGES {
         return Err(AppError::payload_too_large(format!(
-            "source PDFs are limited to {} pages",
+            "This PDF has more than {} pages. Split it into smaller PDFs first.",
             crate::MAX_SOURCE_PDF_PAGES
         )));
     }
 
     report(&progress, 60, "Extracting pages")?;
-    let pages = pdf_io::resolve_pages(selection, page_count, "cannot split a PDF with no pages")?;
+    let pages = pdf_io::resolve_pages(selection, page_count, "This PDF has no pages to extract.")?;
     if pages.len() > max_pages {
         return Err(AppError::bad_request(format!(
-            "requested {} pages; limit is {max_pages}",
+            "{} pages are selected; choose {max_pages} or fewer at a time.",
             pages.len()
         )));
     }

@@ -111,7 +111,7 @@ generic m =
                     ( w, h ) =
                         yardDimensions m
                 in
-                w ++ " × " ++ h ++ " in finished · ¼ in bleed on every edge · 1 PDF"
+                w ++ " × " ++ h ++ " in finished · ¼ in bleed per edge"
 
             else
                 "Correct the sign settings before downloading."
@@ -128,8 +128,26 @@ imposed m =
     else if Dict.values m.quantityDrafts |> List.any (\draft -> Result.toMaybe (V.whole 0 10000 draft) == Nothing) then
         "Correct the copy quantities before downloading."
 
+    else if m.request.quantityRequested <= 0 then
+        "Enter at least one copy before downloading."
+
+    else if m.request.quantityRequested > 10000 then
+        "Use 10000 copies or fewer in total before downloading."
+
+    else if not (m.chosenWidth && m.chosenHeight) then
+        "Enter the finished width and height before downloading."
+
     else
-        imposedLayout m
+        case sizeOverflow m of
+            Just reason ->
+                reason
+
+            Nothing ->
+                if m.layoutError /= "" then
+                    m.layoutError
+
+                else
+                    imposedLayout m
 
 
 imposedLayout : Model -> String

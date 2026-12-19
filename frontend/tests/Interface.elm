@@ -134,8 +134,22 @@ tests =
                         RustWire.cases |> List.filter (\( name, _ ) -> name == "LayoutResult") |> List.head |> Maybe.andThen (Tuple.second >> D.decodeString A.layoutResultDecoder >> Result.toMaybe)
 
                     pending =
-                        { initial | layout = layout, layoutReady = False }
+                        { initial | layout = layout, layoutReady = False, chosenWidth = True, chosenHeight = True }
                 in
                 Expect.equal "Updating print layout… Download is available when the layout is ready." (OutputSummary.imposed pending)
+            )
+        , test "Output summary explains an invalid copy total instead of waiting for a layout"
+            (\_ ->
+                let
+                    layout =
+                        RustWire.cases |> List.filter (\( name, _ ) -> name == "LayoutResult") |> List.head |> Maybe.andThen (Tuple.second >> D.decodeString A.layoutResultDecoder >> Result.toMaybe)
+
+                    r =
+                        initial.request
+
+                    none =
+                        { initial | layout = layout, layoutReady = False, chosenWidth = True, chosenHeight = True, request = { r | impressionQuantities = Just [ 0 ], quantityRequested = 0 } }
+                in
+                Expect.equal "Enter at least one copy before downloading." (OutputSummary.imposed none)
             )
         ]

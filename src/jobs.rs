@@ -261,7 +261,9 @@ impl JobStore {
             .max_active_jobs
             .is_some_and(|max_active_jobs| active_jobs >= max_active_jobs)
         {
-            return Err(AppError::unavailable("server is busy; try again later"));
+            return Err(AppError::unavailable(
+                "Too many jobs are open on this server. Close unused PDF Tools tabs or try again later.",
+            ));
         }
         let id = allocate_job_id(&records)?;
         let cancellation = JobCancellation(Arc::new(AtomicBool::new(false)));
@@ -304,7 +306,7 @@ impl JobStore {
         job.cancellation.0.store(true, Ordering::Release);
         job.state = JobState::Failed {
             stage: "Cancelled".to_string(),
-            error: "operation was cancelled".to_string(),
+            error: "The job was cancelled.".to_string(),
             terminal_at: now,
         };
         Ok(true)
@@ -635,7 +637,7 @@ mod tests {
         let first = store.create().unwrap();
         assert_eq!(
             store.create().unwrap_err().to_string(),
-            "server is busy; try again later"
+            "Too many jobs are open on this server. Close unused PDF Tools tabs or try again later."
         );
 
         store.fail(&first, "failed").unwrap();
@@ -676,7 +678,7 @@ mod tests {
         assert_eq!(snapshot(&store, &id).status(), JobStatus::Error);
         assert_eq!(
             snapshot(&store, &id).error(),
-            Some("operation was cancelled")
+            Some("The job was cancelled.")
         );
         assert!(store.create().is_ok());
     }

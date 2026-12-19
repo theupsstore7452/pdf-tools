@@ -1,9 +1,7 @@
 //! Shared page organization for every workflow, independent of impose geometry.
 use super::state::OperationPermit;
 use crate::{
-    adapters::{
-        require_pdfs, stage_impose_multipart, FileDownload, FormData, StagedImposeForm, UploadFile,
-    },
+    adapters::{stage_impose_multipart, FileDownload, FormData, StagedImposeForm, UploadFile},
     documents,
     error::{AppError, AppResult},
     progress::{report, ProgressCallback},
@@ -57,10 +55,18 @@ pub(crate) async fn prepare_staged(
         .run_pdfium(permit, move || {
             report(&progress_cpu, 30, "Preparing page thumbnails")?;
             if staged.files.len() == 1 {
-                let document = documents::load_pdf_path(&pdfium, staged.files[0].path())?;
+                let document = documents::load_pdf_path(
+                    &pdfium,
+                    staged.files[0].path(),
+                    Some(staged.files[0].filename()),
+                )?;
                 let count = documents::page_count(document.pages().len())?;
                 if count == 0 || count > crate::MAX_SOURCE_PDF_PAGES {
-                    return Err(AppError::bad_request("Invalid PDF page count."));
+                    return Err(AppError::bad_request(format!(
+                        "{} has no pages, or more than {} pages. Choose a different PDF.",
+                        crate::error::file_label(&filename),
+                        crate::MAX_SOURCE_PDF_PAGES
+                    )));
                 }
                 Ok((
                     store.create_from_path(&filename, staged.files[0].path())?,
@@ -69,7 +75,7 @@ pub(crate) async fn prepare_staged(
             } else {
                 let bytes =
                     documents::merge_staged_pdfs(&pdfium, &staged.files, max, progress_cpu)?;
-                let document = documents::load_pdf(&pdfium, bytes.clone().into())?;
+                let document = documents::load_pdf(&pdfium, bytes.clone().into(), None)?;
                 let count = documents::page_count(document.pages().len())?;
                 Ok((
                     store.create(&UploadFile {
@@ -203,10 +209,16 @@ pub(crate) async fn ordered_form(
             .collect();
         return Ok(form);
     }
-    require_pdfs(
-        &form.files,
-        "Page ordering requires PDF pages or images of the same type.",
-    )?;
+    if let Some(file) = form
+        .files
+        .iter()
+        .find(|file| !crate::adapters::is_pdf(&file.bytes))
+    {
+        return Err(AppError::bad_request(format!(
+            "{} can't be combined with PDFs here. Use only PDFs or only images.",
+            crate::error::file_label(&file.filename)
+        )));
+    }
     let files = form.files;
     let filename = files
         .first()

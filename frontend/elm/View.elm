@@ -7,13 +7,14 @@ import Da.Dialog as Dialog
 import Da.Dropdown as Dropdown
 import Da.Feedback as Feedback
 import Da.Field as DaField
-import Da.FileList as FileList
 import Da.Menu as Menu
 import Da.Popover as Popover
+import Da.Reorderable as Reorderable
 import Da.Theme as Theme
 import Da.ThemeToggle as ThemeToggle
 import Dict
 import File
+import FileName
 import Html exposing (..)
 import Html.Attributes exposing (..)
 import Html.Events exposing (..)
@@ -165,11 +166,14 @@ flipDropdown m =
         [ ( "longEdge", "Long edge" ), ( "shortEdge", "Short edge" ) ]
 
 
+{-| Always shows the neutral placeholder, so choosing any preset, including the
+one applied last, applies it.
+-}
 presetDropdown : Model -> ( DaField.Config, Dropdown.Control Msg )
 presetDropdown m =
     dropdownControl m
         (DaField.config "apply-preset" "Apply preset")
-        (Maybe.withDefault "" m.editingPreset)
+        ""
         (( "", "Choose a preset" ) :: List.map (\preset -> ( preset.id, preset.name )) m.presets)
 
 
@@ -257,9 +261,22 @@ numberField m title key n =
         { value = draft, onInput = Field key, kind = DaField.Decimal }
 
 
-textField : String -> String -> String -> (String -> Msg) -> Html Msg
-textField key title draft change =
-    DaField.input [] (DaField.config key title) { value = draft, onInput = change, kind = DaField.Text }
+textField : String -> String -> String -> String -> (String -> Msg) -> Html Msg
+textField key title issue draft change =
+    let
+        config =
+            DaField.config key title
+    in
+    DaField.input []
+        { config
+            | error =
+                if issue == "" then
+                    Nothing
+
+                else
+                    Just issue
+        }
+        { value = draft, onInput = change, kind = DaField.Text }
 
 
 view : Model -> Html Msg
@@ -288,18 +305,28 @@ appView m =
 
           else
             section [ classList [ ( "ready-shell", True ), ( "generic-ready", m.operation /= Impose && not m.pageOrganizer ), ( "page-organizing", m.pageOrganizer ) ] ]
-                [ section [ classList [ ( "ready-card", True ), ( "imposing", m.operation == Impose ) ] ]
+                [ -- The tool selector shows the tool's name; the organizer has its own visible title.
+                  if m.pageOrganizer then
+                    text ""
+
+                  else
+                    h1 [ class "visually-hidden" ] [ text (operationLabel m.operation) ]
+                , section [ classList [ ( "ready-card", True ), ( "imposing", m.operation == Impose ) ] ]
                     [ if m.pageOrganizer then
                         Organizer.view m
 
                       else if m.operation == Impose then
                         imposeView m
 
+                      else if m.operation == YardSign then
+                        yardView m
+
                       else
                         genericView m
                     ]
                 ]
         , statusView m
+        , liveRegions m
         , if m.dialog == "" then
             text ""
 
@@ -338,11 +365,20 @@ workspaceActions m =
         , themeToggle m
         , Menu.view []
             config
-            [ { id = "add", label = "Add " ++ fileLabel, disabled = m.operation == YardSign || m.busy || m.pageOrganizer, onSelect = WorkspaceAction "add" }
-            , { id = "replace", label = "Replace " ++ fileLabel, disabled = m.busy || m.pageOrganizer, onSelect = WorkspaceAction "replace" }
-            , { id = "pages", label = "Organize pages", disabled = m.operation == YardSign || m.busy || m.pageOrganizer, onSelect = WorkspaceAction "pages" }
-            , { id = "clear", label = "Clear workspace", disabled = m.busy || m.pageOrganizer, onSelect = WorkspaceAction "clear" }
-            ]
+            -- Yard Signs uses one PDF and its pages as they are, so adding
+            -- files and organizing pages are left out rather than shown
+            -- disabled without a reason.
+            ((if m.operation == YardSign then
+                [ { id = "replace", label = "Replace PDF", disabled = m.busy || m.pageOrganizer, onSelect = WorkspaceAction "replace" } ]
+
+              else
+                [ { id = "add", label = "Add " ++ fileLabel, disabled = m.busy || m.pageOrganizer, onSelect = WorkspaceAction "add" }
+                , { id = "replace", label = "Replace " ++ fileLabel, disabled = m.busy || m.pageOrganizer, onSelect = WorkspaceAction "replace" }
+                , { id = "pages", label = "Organize pages", disabled = m.busy || m.pageOrganizer, onSelect = WorkspaceAction "pages" }
+                ]
+             )
+                ++ [ { id = "clear", label = "Clear workspace", disabled = m.busy || m.pageOrganizer, onSelect = WorkspaceAction "clear" } ]
+            )
         ]
 
 
@@ -369,6 +405,99 @@ themeToggle m =
         }
 
 
+{-| What a toast means, for styling: error, success, info or progress.
+-}
+toastKind : Toast -> String
+toastKind toast =
+    if List.member toast.kind [ "error", "preview" ] then
+        "error"
+
+    else if toast.kind == "notice" && not (String.startsWith "Theme changed" toast.message) then
+        "success"
+
+    else
+        "info"
+
+
+largeFileMessage : Model -> Maybe String
+largeFileMessage m =
+    if
+        (if List.isEmpty m.pending then
+            m.files
+
+         else
+            m.pending
+        )
+            |> List.map (.file >> File.size)
+            |> List.sum
+            |> (\bytes -> bytes >= 50 * 1024 * 1024)
+    then
+        Just
+            (if m.job == Nothing then
+                "Loading large file… This may take a few minutes. Keep this tab open."
+
+             else
+                "Processing large file… This may take a few minutes. Keep this tab open."
+            )
+
+    else
+        Nothing
+
+
+{-| Two live regions that are always present, so assistive technology hears
+each new message: a polite one for progress phases and confirmations, and an
+assertive one for errors. Each message is a new keyed child of its region; the
+visible toasts are not live regions themselves. Progress is announced when its
+phase changes, never per percent.
+-}
+liveRegions : Model -> Html Msg
+liveRegions m =
+    let
+        polite =
+            case m.toast of
+                Just toast ->
+                    if toastKind toast /= "error" then
+                        [ ( "toast-" ++ String.fromInt toast.id, text toast.message ) ]
+
+                    else
+                        []
+
+                Nothing ->
+                    []
+
+        phase =
+            if m.busy && m.phase /= "" then
+                [ ( "phase-" ++ announcedPhase m.phase ++ (largeFileMessage m |> Maybe.withDefault "")
+                  , text (announcedPhase m.phase ++ (largeFileMessage m |> Maybe.map (\message -> ". " ++ message) |> Maybe.withDefault ""))
+                  )
+                ]
+
+            else
+                []
+
+        alert =
+            case m.toast of
+                Just toast ->
+                    if toastKind toast == "error" then
+                        [ ( "toast-" ++ String.fromInt toast.id, text toast.message ) ]
+
+                    else
+                        []
+
+                Nothing ->
+                    []
+
+        -- Only added children are announced, so a confirmation that stays
+        -- while new work runs is not repeated when a phase changes.
+        region role entries =
+            Keyed.node "div" [ attribute "role" role, attribute "aria-atomic" "false", class ("live-" ++ role) ] (List.map (\( key, content ) -> ( key, span [] [ content ] )) entries)
+    in
+    div [ class "live-announcer visually-hidden" ]
+        [ region "status" (polite ++ phase)
+        , region "alert" alert
+        ]
+
+
 statusView : Model -> Html Msg
 statusView m =
     Keyed.node "aside"
@@ -376,33 +505,16 @@ statusView m =
         ([ if m.busy then
             Just
                 ( "progress"
-                , div [ class "toast toast-progress" ]
-                    [ div [ class "toast-progress-label", attribute "role" "status", attribute "aria-atomic" "true" ]
+                , div [ class "toast toast-progress", attribute "data-kind" "progress" ]
+                    [ div [ class "toast-progress-label", attribute "aria-hidden" "true" ]
                         [ span [] [ text m.phase ], span [] [ text (String.fromInt m.progress ++ "%") ] ]
                     , Feedback.progress [] { label = m.phase, value = Just m.progress }
-                    , if
-                        (if List.isEmpty m.pending then
-                            m.files
+                    , case largeFileMessage m of
+                        Just message ->
+                            p [ class "large-file-status" ] [ text message ]
 
-                         else
-                            m.pending
-                        )
-                            |> List.map (.file >> File.size)
-                            |> List.sum
-                            |> (\bytes -> bytes >= 50 * 1024 * 1024)
-                      then
-                        p [ class "large-file-status", attribute "role" "status", attribute "aria-live" "polite", attribute "aria-atomic" "true" ]
-                            [ text
-                                (if m.job == Nothing then
-                                    "Loading large file… This may take a few minutes. Keep this tab open."
-
-                                 else
-                                    "Processing large file… This may take a few minutes. Keep this tab open."
-                                )
-                            ]
-
-                      else
-                        text ""
+                        Nothing ->
+                            text ""
                     , Button.content []
                         { variant = Button.Secondary, disabled = m.sending, busy = False, className = "toast-action" }
                         [ text
@@ -423,20 +535,10 @@ statusView m =
             |> Maybe.map
                 (\toast ->
                     ( String.fromInt toast.id
-                    , div [ class "toast" ]
-                        [ p
-                            [ attribute "role"
-                                (if List.member toast.kind [ "error", "preview" ] then
-                                    "alert"
-
-                                 else
-                                    "status"
-                                )
-                            , attribute "aria-atomic" "true"
-                            ]
-                            [ text toast.message ]
+                    , div [ class "toast", attribute "data-kind" (toastKind toast) ]
+                        [ p [] [ text toast.message ]
                         , div [ class "toast-actions" ]
-                            [ if List.member toast.kind [ "error", "cancel", "preview" ] then
+                            [ if toast.retry && List.member toast.kind [ "error", "cancel", "preview" ] && not (preparationFailed m) then
                                 Button.content []
                                     { variant = Button.Secondary, disabled = m.busy, busy = False, className = "toast-action" }
                                     [ text
@@ -492,19 +594,22 @@ emptyView m =
         formats =
             case m.preferredTool of
                 Just ImagePdf ->
-                    "Choose PNG or JPEG images. One image becomes one PDF page."
+                    "PNG or JPEG. One image per PDF page."
 
                 Just Merge ->
-                    "Choose at least two PDF files. You can change their order next."
+                    "Two or more PDFs."
 
                 Just PdfImage ->
-                    "Choose one or more PDF files."
+                    "One or more PDFs."
 
                 Just YardSign ->
-                    "Choose one PDF. Each page becomes a sign."
+                    "One PDF. Each page becomes a sign."
 
                 Just Split ->
-                    "Choose one PDF, then select the pages to keep."
+                    "One PDF. Choose which pages to keep after upload."
+
+                Just Impose ->
+                    "PDF, PNG or JPEG artwork."
 
                 _ ->
                     "PDF, PNG, and JPEG supported"
@@ -512,9 +617,27 @@ emptyView m =
     div [ class "home-view" ]
         [ div [ class "home-content" ]
             [ header [ class "home-header" ] [ h1 [] [ text "PDF Tools" ], themeToggle m ]
+            , Card.view [ id "upload-card", attribute "role" "region", attribute "aria-label" "Upload files" ]
+                [ div [ class "empty-state-content" ]
+                    [ div [ class "empty-intro" ]
+                        [ h2 [] [ text (Maybe.map operationLabel m.preferredTool |> Maybe.withDefault "Drop files here") ]
+                        , p [ id "empty-state-description", class "empty-formats" ] [ text formats ]
+                        ]
+                    , Button.content [ id "browse-files", attribute "aria-describedby" "empty-state-description" ] { variant = Button.Primary, disabled = m.busy, busy = False, className = "primary-button" } [ text "Browse files" ] (Browse False)
+                    , if m.preferredTool /= Nothing then
+                        p [ class "upload-drop-hint" ] [ text "Or drop files here" ]
+
+                      else
+                        text ""
+                    , if m.preferredTool == Just YardSign then
+                        connectorPanel m
+
+                      else
+                        text ""
+                    ]
+                ]
             , section [ class "home-tools", attribute "aria-labelledby" "home-tools-title" ]
-                [ h2 [ id "home-tools-title" ] [ text "What would you like to do?" ]
-                , p [] [ text "Choose a tool, or browse files to get started." ]
+                [ h2 [ id "home-tools-title" ] [ text "Choose a tool" ]
                 , div [ class "home-tool-list", attribute "role" "group", attribute "aria-label" "Choose a PDF tool" ]
                     (List.map
                         (\op ->
@@ -535,23 +658,6 @@ emptyView m =
                         )
                         [ PdfImage, Split, Merge, ImagePdf, Impose, YardSign ]
                     )
-                ]
-            , Card.view [ id "upload-card", attribute "aria-label" "Upload files" ]
-                [ div [ class "empty-state-content" ]
-                    [ div [ class "empty-intro" ] [ h2 [] [ text (Maybe.map operationLabel m.preferredTool |> Maybe.withDefault "Drop your files here") ] ]
-                    , Button.content [ id "browse-files", attribute "aria-describedby" "empty-state-description" ] { variant = Button.Primary, disabled = m.busy, busy = False, className = "primary-button" } [ text "Browse files" ] (Browse False)
-                    , p [ id "empty-state-description", class "empty-formats" ] [ text formats ]
-                    , if m.preferredTool == Just YardSign then
-                        connectorPanel m
-
-                      else
-                        text ""
-                    , if m.preferredTool /= Nothing then
-                        p [ class "upload-drop-hint" ] [ text "Or drop your files anywhere on this page." ]
-
-                      else
-                        text ""
-                    ]
                 ]
             ]
         ]
@@ -574,20 +680,22 @@ connectorPanel m =
                 NotChecked ->
                     ""
     in
-    div []
-        [ p [ class "field-help", attribute "role" "status" ] [ text status ]
-        , case m.connector of
-            Unavailable _ ->
-                Button.view [] { variant = Button.Secondary, disabled = m.busy, busy = False, className = "" } "Retry detection" CheckConnector
+    Html.details [ class "yard-connector" ]
+        [ Html.summary [] [ text "VersaWorks" ]
+        , div [ class "yard-connector-content" ]
+            [ p [ class "field-help", attribute "role" "status" ] [ text status ]
+            , case m.connector of
+                Unavailable _ ->
+                    Button.view [] { variant = Button.Secondary, disabled = m.busy, busy = False, className = "" } "Retry detection" CheckConnector
 
-            _ ->
+                _ ->
+                    text ""
+            , if List.isEmpty m.files then
                 text ""
-        , if List.isEmpty m.files then
-            text ""
 
-          else
-            Button.view [] { variant = Button.Secondary, disabled = not (canSendYard m), busy = False, className = "" } "Send to VersaWorks" SendYard
-        , p [ class "field-help", attribute "role" "status" ] [ text m.delivery ]
+              else
+                Button.view [] { variant = Button.Secondary, disabled = not (canSendYard m), busy = False, className = "" } "Send to VersaWorks" SendYard
+            ]
         ]
 
 
@@ -610,11 +718,11 @@ yardSizeSelector m =
     DaField.select [] (DaField.config "yard-size" "Finished size (in)") { value = Maybe.map yardPresetKey m.yardPreset |> Maybe.withDefault "custom", onInput = Field "yard-size", options = fieldOptions (List.map optionFor yardPresets ++ [ ( "custom", "Custom" ) ]) }
 
 
-yardDimension : String -> String -> Html Msg
-yardDimension key draft =
+yardDimension : String -> String -> String -> Html Msg
+yardDimension key dimensionLabel draft =
     let
         config =
-            DaField.config ("yard-" ++ key) ("Finished " ++ key ++ " (in)")
+            DaField.config ("yard-" ++ key) (dimensionLabel ++ " (in)")
     in
     DaField.input []
         { config
@@ -623,7 +731,13 @@ yardDimension key draft =
                     Nothing
 
                 else
-                    Just "Enter a size greater than 0 and no more than 199.5 inches."
+                    Just
+                        (if String.contains "," draft then
+                            "Use a point for decimals, like 12.5."
+
+                         else
+                            V.numberRange 0.01 199.5
+                        )
         }
         { value = draft, onInput = Field ("yard-" ++ key), kind = DaField.Decimal }
 
@@ -634,47 +748,68 @@ queueView m =
         [ div [ class "file-queue-head" ]
             [ div [ class "queue-heading" ] [ h2 [] [ text "Files" ], span [ class "count-badge" ] [ text (String.fromInt (List.length m.files)) ] ]
             , div [ class "file-queue-actions" ]
-                [ if m.operation == YardSign then
-                    Button.view [] { variant = Button.Secondary, disabled = m.busy, busy = False, className = "" } "Replace PDF" (Browse False)
-
-                  else
-                    Button.view [ id "add-files" ] { variant = Button.Secondary, disabled = m.busy, busy = False, className = "" } "Add files" (Browse True)
-                , if m.operation /= Impose && m.operation /= YardSign then
+                [ Button.view [ id "add-files" ] { variant = Button.Secondary, disabled = m.busy, busy = False, className = "" } "Add files" (Browse True)
+                , if m.operation /= Impose then
                     Button.view [ id "organize-files" ] { variant = Button.Quiet, disabled = m.busy, busy = False, className = "" } "Organize pages" OpenPages
 
                   else
                     text ""
                 ]
             ]
-        , FileList.view []
-            { id = "file-queue", label = "Selected files", moveUp = "Move up", moveDown = "Move down", remove = "Remove" }
-            { items =
-                List.map
-                    (\f ->
-                        { id = String.fromInt f.id
-                        , name = File.name f.file
-                        , detail =
-                            Just
-                                (if isPdf f.file then
-                                    String.fromInt f.pages
-                                        ++ (if f.pages == 1 then
-                                                " page"
+        , fileList m
+        ]
 
-                                            else
-                                                " pages"
-                                           )
 
-                                 else
-                                    "300 DPI"
-                                )
-                        }
-                    )
-                    m.files
-            , state = m.fileOrder
-            , disabled = m.busy
-            , onChange = Reordered
-            , onRemove = \id -> String.toInt id |> Maybe.map Remove |> Maybe.withDefault NoOp
+{-| Da.FileList's rows, with file names that truncate in the middle so the end
+of each name and its extension stay visible.
+-}
+fileList : Model -> Html Msg
+fileList m =
+    let
+        danger =
+            Button.danger
+
+        item f =
+            let
+                name =
+                    File.name f.file
+            in
+            { id = String.fromInt f.id
+            , label = name
+            , content =
+                div [ class "da-file-list__meta" ]
+                    [ span [ class "da-file-list__name middle-truncate", title name ] (FileName.parts name)
+                    , small [ class "da-file-list__detail" ]
+                        [ text
+                            (if isPdf f.file then
+                                String.fromInt f.pages
+                                    ++ (if f.pages == 1 then
+                                            " page"
+
+                                        else
+                                            " pages"
+                                       )
+
+                             else
+                                "300 DPI"
+                            )
+                        ]
+                    ]
             }
+
+        remove entry =
+            [ Button.icon [] { danger | disabled = m.busy } ("Remove: " ++ entry.label) (text "×") (String.toInt entry.id |> Maybe.map Remove |> Maybe.withDefault NoOp) ]
+    in
+    div [ class "da-file-list" ]
+        [ if List.length m.files > 1 then
+            p [ class "field-help file-queue-help" ] [ text "Drag files to change their order, or use the arrow buttons. On a focused row, Alt with the up or down arrow key also moves it." ]
+
+          else
+            text ""
+        , Reorderable.viewWithActions []
+            { id = "file-queue", label = "Selected files", moveUp = "Move up", moveDown = "Move down" }
+            remove
+            { items = List.map item m.files, state = m.fileOrder, disabled = m.busy, onChange = Reordered }
         ]
 
 
@@ -694,8 +829,8 @@ pageChoices m =
 
           else
             text ""
-        , div [ class "field" ]
-            [ span [] [ text "Pages" ]
+        , fieldset [ class "field page-choice" ]
+            [ legend [] [ text "Pages" ]
             , div [ class "page-selection-actions" ]
                 [ Button.content
                     [ attribute "aria-pressed"
@@ -751,30 +886,6 @@ genericView m =
 
         fields =
             case m.operation of
-                YardSign ->
-                    [ yardSizeSelector m ]
-                        ++ (if m.yardPreset == Nothing then
-                                [ yardDimension "width" m.yardWidth, yardDimension "height" m.yardHeight ]
-
-                            else
-                                []
-                           )
-                        ++ [ choices "Artwork scaling" "yard-mode" m.yardMode [ ( "fit", "Fit" ), ( "fill", "Fill" ), ( "stretch", "Stretch" ) ]
-                           , small [ class "field-help" ]
-                                [ text
-                                    (case m.yardMode of
-                                        "fill" ->
-                                            "Fill the sheet proportionally. Edges may be cropped."
-
-                                        "stretch" ->
-                                            "Stretch to the sheet. Artwork proportions may change."
-
-                                        _ ->
-                                            "Keep all artwork in proportion. Blank margins may remain."
-                                    )
-                                ]
-                           ]
-
                 PdfImage ->
                     [ pageChoices m
                     , choices "Image format" "target" m.target [ ( "png", "PNG" ), ( "jpeg", "JPEG" ) ]
@@ -810,7 +921,7 @@ genericView m =
                                         Nothing
 
                                     else
-                                        Just "Enter a whole number from 1 to 1000."
+                                        Just (V.wholeRange 1 1000)
                             }
                             { value = m.chunk, onInput = Field "chunk", kind = DaField.Integer }
 
@@ -842,23 +953,68 @@ genericView m =
                 _ ->
                     "Download PDF"
     in
-    div [ classList [ ( "workspace-grid ordered-files", True ), ( "yard-workspace", m.operation == YardSign ), ( "file-action-workspace", List.member m.operation [ Merge, ImagePdf ] ) ] ]
+    div [ classList [ ( "workspace-grid ordered-files", True ), ( "file-action-workspace", List.member m.operation [ Merge, ImagePdf ] ) ] ]
         [ queueView m
         , Html.form [ class "tool-form", attribute "aria-label" (Model.operationLabel m.operation ++ " settings"), onSubmit Submit ]
             [ fieldset [ class "tool-form-fields", disabled m.busy ] fields
             , p [ class "output-summary", attribute "role" "status", attribute "aria-atomic" "true" ] [ text (OutputSummary.generic m) ]
-            , div [ class "submit-row" ] [ Button.submitContent [] { variant = Button.Primary, disabled = m.busy || (m.operation == YardSign && not (validYardSettings m)) || not validPages || not validChunk, busy = False, className = "primary-button" } [ text action ] ]
-            , if m.operation == YardSign then
-                connectorPanel m
-
-              else
-                text ""
+            , div [ class "submit-row" ] [ Button.submitContent [ id "export-submit" ] { variant = Button.Primary, disabled = m.busy || not validPages || not validChunk, busy = False, className = "primary-button" } [ text action ] ]
             ]
-        , if m.operation == YardSign then
-            yardProofView m
+        ]
 
-          else
-            text ""
+
+yardView : Model -> Html Msg
+yardView m =
+    let
+        scaling =
+            DaField.config "yard-mode" "Artwork fit"
+
+        scalingHelp =
+            case m.yardMode of
+                "fill" ->
+                    "Keeps proportions. Edges may be cropped."
+
+                "stretch" ->
+                    "Fills the sign. Proportions may change."
+
+                _ ->
+                    "Keeps all artwork in proportion. Margins may remain."
+    in
+    div [ class "yard-workspace" ]
+        [ case List.head m.files of
+            Just file ->
+                section [ class "yard-source", attribute "aria-label" "Selected PDF" ]
+                    [ p [ class "yard-source-name" ] [ text (File.name file.file) ]
+                    , div [ class "yard-source-actions" ]
+                        [ Button.view [ id "replace-pdf" ] { variant = Button.Secondary, disabled = m.busy, busy = False, className = "" } "Replace PDF" (Browse False)
+                        , Button.content [ attribute "aria-label" "Remove PDF" ] { variant = Button.Quiet, disabled = m.busy, busy = False, className = "" } [ text "Remove" ] (Remove file.id)
+                        ]
+                    ]
+
+            Nothing ->
+                text ""
+        , Html.form [ class "yard-form", attribute "aria-label" "Yard Signs settings", onSubmit Submit ]
+            [ fieldset [ class "tool-form-fields yard-settings", disabled m.busy ]
+                [ yardSizeSelector m
+                , if m.yardPreset == Nothing then
+                    div [ class "yard-dimensions" ] [ yardDimension "width" "Width" m.yardWidth, yardDimension "height" "Height" m.yardHeight ]
+
+                  else
+                    text ""
+                , DaField.segmented []
+                    { scaling | description = Just scalingHelp }
+                    { value = m.yardMode, onSelect = Field "yard-mode", options = fieldOptions [ ( "fit", "Fit" ), ( "fill", "Fill" ), ( "stretch", "Stretch" ) ] }
+                ]
+            , div [ class "yard-export" ]
+                [ Button.submit [ id "yard-download" ] { variant = Button.Primary, disabled = m.busy || not (validYardSettings m), busy = False, className = "primary-button" } "Download PDF"
+                , connectorPanel m
+                , p [ class "yard-delivery field-help", attribute "role" "status" ] [ text m.delivery ]
+                ]
+
+            -- After the export actions, so keyboard order follows the visual
+            -- order: settings and export on the left, then the proof.
+            , yardProofView m
+            ]
         ]
 
 
@@ -877,14 +1033,29 @@ yardProofView m =
         full dimension =
             String.toFloat dimension |> Maybe.withDefault 0 |> (+) 0.5 |> String.fromFloat
 
-        pageButton label page =
-            Button.content [] { variant = Button.Secondary, disabled = page < 1 || page > count, busy = False, className = "" } [ text label ] (YardPage page)
+        pageButton label forward page =
+            Button.icon []
+                { variant = Button.Secondary, disabled = page < 1 || page > count, busy = False, className = "" }
+                label
+                (setupArrow forward)
+                (YardPage page)
 
         message value_ =
             p [ attribute "role" "status" ] [ text value_ ]
     in
-    section [ class "yard-proof", attribute "aria-label" "Sign proof" ]
-        [ div [ class "yard-proof-heading" ] [ h2 [] [ text "Sign proof" ], span [] [ text ("Page " ++ String.fromInt proof.page ++ " of " ++ String.fromInt count) ] ]
+    section [ class "yard-proof", attribute "aria-labelledby" "yard-proof-title" ]
+        [ div [ class "yard-proof-heading" ]
+            [ h2 [ id "yard-proof-title" ] [ text "Sign proof" ]
+            , if count > 1 then
+                div [ class "yard-proof-pages", attribute "role" "group", attribute "aria-label" "Proof pages" ]
+                    [ pageButton "Previous page" False (proof.page - 1)
+                    , span [ attribute "role" "status" ] [ text ("Page " ++ String.fromInt proof.page ++ " of " ++ String.fromInt count) ]
+                    , pageButton "Next page" True (proof.page + 1)
+                    ]
+
+              else
+                text ""
+            ]
         , div [ class "sheet-stage yard-proof-stage" ]
             [ if not (validYardSettings m) then
                 message "Enter a valid finished size to see the proof."
@@ -898,18 +1069,22 @@ yardProofView m =
               else
                 Svg.svg [ SA.viewBox ("0 0 " ++ full w ++ " " ++ full h), attribute "role" "img", attribute "aria-label" ("Output proof, page " ++ String.fromInt proof.page) ]
                     [ Svg.rect [ SA.width (full w), SA.height (full h), SA.fill "white" ] []
-                    , Svg.image [ SA.xlinkHref proof.url, SA.width (full w), SA.height (full h), SA.preserveAspectRatio "none" ] []
+                    , Svg.image [ attribute "href" proof.url, SA.width (full w), SA.height (full h), SA.preserveAspectRatio "none" ] []
                     , Svg.rect [ SA.class "yard-trim", SA.x "0.25", SA.y "0.25", SA.width w, SA.height h, SA.fill "none", attribute "vector-effect" "non-scaling-stroke" ] []
                     ]
             ]
-        , div [ class "yard-proof-footer" ]
-            [ small [] [ text "Dashed line: finished trim, ¼ in from each edge." ]
-            , if count > 1 then
-                div [ class "yard-proof-pages" ] [ pageButton "Previous page" (proof.page - 1), pageButton "Next page" (proof.page + 1) ]
+        , if validYardSettings m then
+            div [ class "yard-proof-footer" ]
+                [ small [] [ text (OutputSummary.generic m) ]
+                , if proof.url /= "" then
+                    small [ class "yard-trim-label" ] [ text "Trim line" ]
 
-              else
-                text ""
-            ]
+                  else
+                    text ""
+                ]
+
+          else
+            text ""
         ]
 
 
@@ -929,7 +1104,7 @@ imposeView m =
              else if m.layoutReady then
                 "ready"
 
-             else if m.error /= "" then
+             else if m.error /= "" || m.layoutError /= "" then
                 "error"
 
              else
@@ -937,14 +1112,7 @@ imposeView m =
             )
         ]
         [ if m.source == Nothing then
-            div [ class "impose-preparation-region" ]
-                [ p [] [ text "Prepare your selected artwork to open the sheet." ]
-                , if not m.busy then
-                    primary "Retry preparation" Retry False
-
-                  else
-                    text ""
-                ]
+            preparationView m
 
           else
             div [ classList [ ( "gang-grid", True ), ( "elm-impose-grid", True ), ( "elm-preview-active", m.rail == "preview" ) ] ]
@@ -1073,9 +1241,6 @@ setupView m =
         r =
             m.request
 
-        title =
-            List.drop m.step [ "Size", "Sheet", "Review" ] |> List.head |> Maybe.withDefault "Size"
-
         manual =
             Maybe.withDefault { rows = 1, columns = 1, rotationDegrees = 0, margins = Nothing } r.manual
 
@@ -1100,14 +1265,10 @@ setupView m =
         controls =
             case m.step of
                 0 ->
-                    [ h3 [] [ text "Finished piece size" ]
+                    [ h2 [] [ text "Finished piece size" ]
                     , p [ class "field-help setup-intro" ] [ text "The size of each piece after cutting. We start with the size detected in your artwork." ]
                     , div [ class "field-grid two" ] [ numberField m "Width (in)" "finished-width" r.finishedCutSize.width, numberField m "Height (in)" "finished-height" r.finishedCutSize.height ]
-                    , if m.sizeNotice /= "" then
-                        p [ class "size-fit-notice", attribute "role" "status" ] [ text m.sizeNotice ]
-
-                      else
-                        text ""
+                    , sizeNoticeView m
                     , details
                         (class "setup-options size-layout-options"
                             :: (if r.layoutMode == A.LayoutModeManual then
@@ -1161,7 +1322,7 @@ setupView m =
                     ]
 
                 1 ->
-                    [ h3 [] [ text "Quantity and sheet" ]
+                    [ h2 [] [ text "Quantity and sheet" ]
                     , choices "How should these pages print?"
                         "mode"
                         (if r.impositionMode == A.ImpositionModeRepeat then
@@ -1176,7 +1337,7 @@ setupView m =
                             numberField m "Copies" "copies" (toFloat r.quantityRequested)
 
                         else
-                            div [ class "repeat-quantity-section", attribute "aria-label" "Copy quantities" ]
+                            div [ class "repeat-quantity-section", attribute "role" "group", attribute "aria-label" "Copy quantities" ]
                                 [ span [ class "quantity-summary-label" ] [ text "Copy quantities" ]
                                 , strong [ class "quantity-summary-total" ] [ text (String.fromInt r.quantityRequested ++ " total copies") ]
                                 , p [ class "quantity-summary-detail" ]
@@ -1213,6 +1374,7 @@ setupView m =
 
                       else
                         text ""
+                    , sizeNoticeView m
                     , dropdownView (printingDropdown m)
                     , if modBy 2 (Maybe.withDefault 1 r.sourcePageCount) /= 0 then
                         p [ class "field-help" ] [ text "Double-sided printing needs an even number of artwork pages: one front and one back per pair." ]
@@ -1263,10 +1425,10 @@ setupView m =
                     ]
 
                 _ ->
-                    [ h3 [] [ text "Review your PDF" ]
+                    [ h2 [] [ text "Review your PDF" ]
                     , p [ class "setup-intro field-help" ] [ text "Check the sheet preview, then download your PDF for printing." ]
                     , p [ class "output-summary", attribute "role" "status", attribute "aria-atomic" "true" ] [ text (OutputSummary.imposed m) ]
-                    , if Dict.keys m.drafts |> List.any (\key -> List.member key [ "invalid:finished-width", "invalid:finished-height", "invalid:rows", "invalid:columns" ]) then
+                    , if (Dict.keys m.drafts |> List.any (\key -> List.member key [ "invalid:finished-width", "invalid:finished-height", "invalid:rows", "invalid:columns" ])) || sizeOverflow m /= Nothing then
                         btn "Check piece size and layout" (SetStep 0)
 
                       else
@@ -1286,7 +1448,7 @@ setupView m =
                                     "Finished piece"
                                 )
                             ]
-                        , dd [] [ text (String.fromFloat r.finishedCutSize.width ++ " × " ++ String.fromFloat r.finishedCutSize.height ++ " in") ]
+                        , dd [] [ text (I.dimensions r.finishedCutSize) ]
                         , dt [] [ text "Artwork" ]
                         , dd []
                             [ text
@@ -1381,7 +1543,7 @@ setupView m =
                             , p [ class "field-help" ] [ text "Bleed extends artwork beyond the cut line to help avoid white edges after trimming." ]
                             ]
                         ]
-                    , div [ class "production-notes", attribute "aria-label" "Print warnings" ] (Maybe.map (.warnings >> List.map (\w -> p [ class "field-help" ] [ text (w.problem ++ " " ++ w.impact ++ " " ++ w.fix) ])) m.layout |> Maybe.withDefault [])
+                    , div [ class "production-notes", attribute "role" "group", attribute "aria-label" "Print warnings" ] (Maybe.map (.warnings >> List.map (\w -> p [ class "field-help" ] [ text (w.problem ++ " " ++ w.impact ++ " " ++ w.fix) ])) m.layout |> Maybe.withDefault [])
                     ]
     in
     Keyed.node "section"
@@ -1437,7 +1599,6 @@ setupView m =
                                    )
                             )
                         ]
-                        :: h3 [ class "visually-hidden" ] [ text title ]
                         :: controls
                     )
                 ]
@@ -1461,7 +1622,7 @@ setupView m =
                   else
                     text ""
                 , if m.step == 2 then
-                    Button.content [] { variant = Button.Primary, disabled = not (setupValid m) || m.busy || not m.layoutReady, busy = False, className = "primary-button setup-download-button" } [ text "Download imposed PDF" ] Submit
+                    Button.content [ id "download-imposed-pdf" ] { variant = Button.Primary, disabled = not (setupValid m) || m.busy || not m.layoutReady, busy = False, className = "primary-button setup-download-button" } [ text "Download imposed PDF" ] Submit
 
                   else
                     Button.content []
@@ -1479,6 +1640,23 @@ setupView m =
                 ]
           )
         ]
+
+
+{-| The automatic size's reduction, or why a chosen size does not fit. Neither
+changes what the person entered.
+-}
+sizeNoticeView : Model -> Html Msg
+sizeNoticeView m =
+    case sizeOverflow m of
+        Just reason ->
+            p [ class "size-fit-notice", attribute "role" "status" ] [ text reason ]
+
+        Nothing ->
+            if m.sizeNotice /= "" then
+                p [ class "size-fit-notice", attribute "role" "status" ] [ text m.sizeNotice ]
+
+            else
+                text ""
 
 
 sheetName : A.SizeInches -> String
@@ -1515,7 +1693,7 @@ toolbarView m =
             { base | open = m.presetsOpen }
 
         fitting =
-            DaField.config "fit" "Artwork fitting"
+            DaField.config "fit" "Artwork fit"
 
         fittingDescription =
             "Fit keeps proportions and shows all artwork. Fill keeps proportions and crops to fill the finished size. Stretch scales width and height independently; this can distort artwork."
@@ -1593,7 +1771,7 @@ savedView : Model -> Html Msg
 savedView m =
     div [ class "elm-saved" ]
         [ dropdownView (presetDropdown m)
-        , textField "setup-name" "Setup name" m.savedName (Field "name")
+        , textField "setup-name" "Setup name" m.nameError m.savedName (Field "name")
         , div [ class "elm-button-row" ]
             [ btn
                 (if m.editingPreset == Nothing then
@@ -1646,20 +1824,55 @@ dialogView m =
         count =
             List.sum (List.map .pages m.files)
 
+        subject =
+            if List.length m.files > 1 then
+                "These PDFs have"
+
+            else
+                "This PDF has"
+
         issue =
-            V.pages count m.rangeDraft |> Result.map (\_ -> "") |> Result.withDefault "Enter valid pages or ranges within this source."
+            case V.pagesIn subject count m.rangeDraft of
+                Ok _ ->
+                    Nothing
+
+                Err reason ->
+                    Just reason
 
         content =
             case m.dialog of
                 "range" ->
-                    [ p [] [ text ("This source has " ++ String.fromInt count ++ " pages. Example: 1-3, 5, 8-10") ]
-                    , textField "range-input" "Pages" m.rangeDraft (Field "range")
-                    , if issue /= "" then
-                        small [ class "field-error", attribute "role" "alert" ] [ text issue ]
+                    let
+                        range =
+                            DaField.config "range-input" "Pages"
+                    in
+                    [ DaField.input [ onBlur CheckRange ]
+                        { range
+                            | description =
+                                Just
+                                    (subject
+                                        ++ " "
+                                        ++ String.fromInt count
+                                        ++ (if count == 1 then
+                                                " page."
 
-                      else
-                        text ""
-                    , primary "Apply range" ApplyDialog (issue /= "")
+                                            else
+                                                " pages."
+                                           )
+                                        ++ " Example: 1-3, 5, 8-10"
+                                    )
+
+                            -- The reason appears once the field is left or
+                            -- applied, not while a range is still being typed.
+                            , error =
+                                if m.rangeChecked then
+                                    issue
+
+                                else
+                                    Nothing
+                        }
+                        { value = m.rangeDraft, onInput = Field "range", kind = DaField.Text }
+                    , primary "Apply range" ApplyDialog (issue /= Nothing)
                     ]
 
                 "quantities" ->
@@ -1672,7 +1885,11 @@ dialogView m =
                                 "Set a default for every page, then adjust exceptions below."
                             )
                         ]
-                    , DaField.input
+                    , let
+                        bulk =
+                            DaField.config "bulk-copy-quantity" "Copies for all"
+                      in
+                      DaField.input
                         [ preventDefaultOn "keydown"
                             (D.field "key" D.string
                                 |> D.andThen
@@ -1685,14 +1902,16 @@ dialogView m =
                                     )
                             )
                         ]
-                        (DaField.config "bulk-copy-quantity" "Copies for all")
-                        { value = m.bulkDraft, onInput = Field "bulk", kind = DaField.Integer }
-                    , if Result.toMaybe (V.whole 0 10000 m.bulkDraft) == Nothing then
-                        small [ class "field-error", attribute "role" "alert" ] [ text "Enter a whole number from 0 to 10000." ]
+                        { bulk
+                            | error =
+                                if Result.toMaybe (V.whole 1 10000 m.bulkDraft) == Nothing then
+                                    Just (V.wholeRange 1 10000)
 
-                      else
-                        text ""
-                    , primary "Apply to all" ApplyDialog (Result.toMaybe (V.whole 0 10000 m.bulkDraft) == Nothing)
+                                else
+                                    Nothing
+                        }
+                        { value = m.bulkDraft, onInput = Field "bulk", kind = DaField.Integer }
+                    , primary "Apply to all" ApplyDialog (Result.toMaybe (V.whole 1 10000 m.bulkDraft) == Nothing)
                     , div [ class "quantity-dialog-list" ]
                         (I.quantities m.request
                             |> List.indexedMap
@@ -1714,7 +1933,7 @@ dialogView m =
                                         { config
                                             | error =
                                                 if Result.toMaybe (V.whole 0 10000 draft) == Nothing then
-                                                    Just "Enter a whole number from 0 to 10000."
+                                                    Just (V.wholeRange 0 10000)
 
                                                 else
                                                     Nothing
@@ -1722,7 +1941,7 @@ dialogView m =
                                         { value = draft, onInput = Quantity i, kind = DaField.Integer }
                                 )
                         )
-                    , primary "Done" CloseDialog (not (Dict.isEmpty (Dict.filter (\_ v -> Result.toMaybe (V.whole 0 10000 v) == Nothing) m.quantityDrafts)))
+                    , primary "Done" DoneDialog (not (Dict.isEmpty (Dict.filter (\_ v -> Result.toMaybe (V.whole 0 10000 v) == Nothing) m.quantityDrafts)))
                     ]
 
                 _ ->
@@ -1744,18 +1963,124 @@ dialogView m =
                         "bulk-copy-quantity"
 
                      else
-                        "button"
+                        "dialog-dismiss"
                     )
         }
         { body = [ Html.form [ class "elm-dialog-content", onSubmit ApplyDialog ] content ]
         , actions =
-            [ btn
-                (if m.dialog == "clear" then
-                    "Keep working"
+            [ Button.content [ id "dialog-dismiss" ]
+                { variant = Button.Secondary, disabled = False, busy = False, className = "ghost-button" }
+                [ text
+                    (if m.dialog == "clear" then
+                        "Keep working"
 
-                 else
-                    "Cancel"
-                )
+                     else
+                        "Cancel"
+                    )
+                ]
                 CloseDialog
             ]
         }
+
+
+{-| Impose has no prepared artwork yet: preparation is running, failed, or was
+stopped. Say which, name the files and why it failed, and offer Retry only when
+retrying can help.
+-}
+preparationView : Model -> Html Msg
+preparationView m =
+    let
+        files =
+            if List.isEmpty m.pending then
+                m.files
+
+            else
+                m.pending
+    in
+    div [ class "impose-preparation-region" ]
+        [ if m.busy then
+            p [] [ text "Preparing your artwork…" ]
+
+          else
+            div [ class "impose-preparation-failure" ]
+                [ h2 [] [ text "The sheet couldn't open" ]
+                , p [ class "impose-preparation-reason" ]
+                    [ text
+                        (if m.error /= "" then
+                            m.error
+
+                         else
+                            "Artwork preparation stopped before the sheet opened."
+                        )
+                    ]
+                , ul [ class "impose-preparation-files", attribute "aria-label" "Artwork files" ]
+                    (List.map (\f -> li [ class "middle-truncate", title (File.name f.file) ] (FileName.parts (File.name f.file))) files)
+                , div [ class "impose-preparation-actions" ]
+                    [ if preparationRetry m then
+                        Button.content [ id "retry-preparation" ] { variant = Button.Primary, disabled = False, busy = False, className = "primary-button" } [ text "Retry preparation" ] Retry
+
+                      else
+                        text ""
+                    , Button.content [ id "choose-different-files" ]
+                        { variant =
+                            if preparationRetry m then
+                                Button.Secondary
+
+                            else
+                                Button.Primary
+                        , disabled = False
+                        , busy = False
+                        , className = ""
+                        }
+                        [ text "Choose different files" ]
+                        (Browse False)
+                    ]
+                ]
+        ]
+
+
+{-| Retrying preparation can help after a transient failure or a stop, not
+after the server rejected the artwork.
+-}
+preparationRetry : Model -> Bool
+preparationRetry m =
+    m.error == "" || m.retryKind /= ""
+
+
+{-| The failed-preparation panel shows its own Retry, so its toast does not
+repeat it.
+-}
+preparationFailed : Model -> Bool
+preparationFailed m =
+    m.operation == Impose && m.source == Nothing && not m.pageOrganizer && not (List.isEmpty m.files)
+
+
+{-| A progress phase without its running counts, so "Rendering page 4" and
+"Rendering page 5" are one announcement: "Rendering pages".
+-}
+announcedPhase : String -> String
+announcedPhase phase =
+    let
+        words =
+            String.words phase
+                |> List.foldl
+                    (\word ( kept, stopped ) ->
+                        if stopped || String.any Char.isDigit word then
+                            ( kept, True )
+
+                        else
+                            ( kept ++ [ word ], False )
+                    )
+                    ( [], False )
+                |> Tuple.first
+    in
+    case List.reverse words of
+        [] ->
+            phase
+
+        last :: rest ->
+            if List.member last [ "page", "image" ] then
+                String.join " " (List.reverse rest ++ [ last ++ "s" ])
+
+            else
+                String.join " " words

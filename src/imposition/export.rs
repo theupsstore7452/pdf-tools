@@ -32,7 +32,7 @@ pub(crate) fn flatten_annotations_for_export(
     progress: Option<ProgressCallback>,
 ) -> AppResult<UploadFile> {
     report(&progress, 28, "Opening source artwork")?;
-    let document = pdf_io::load_pdf(pdfium, file.bytes.clone())?;
+    let document = pdf_io::load_pdf(pdfium, file.bytes.clone(), Some(&file.filename))?;
     let page_count = usize::try_from(document.pages().len())
         .map_err(|_| AppError::Internal("invalid PDF page count".to_string()))?;
     validate_flatten_page_count(page_count)?;
@@ -42,9 +42,7 @@ pub(crate) fn flatten_annotations_for_export(
             .map_err(|_| AppError::Internal("invalid PDF page index".to_string()))?
             + 1;
         let page = document.pages().get(page_index).map_err(|error| {
-            AppError::bad_request(format!(
-                "could not inspect PDF page {page_number} annotations: {error}"
-            ))
+            AppError::bad_request_cause(format!("Page {page_number} of the artwork could not be read. Export the PDF again and retry."), error)
         })?;
         if !page.annotations().is_empty() {
             has_annotations = true;
@@ -66,14 +64,10 @@ pub(crate) fn flatten_annotations_for_export(
     for page_index in document.pages().as_range() {
         let page_number = page_index + 1;
         let mut page = document.pages().get(page_index).map_err(|error| {
-            AppError::bad_request(format!(
-                "could not inspect PDF page {page_number} annotations: {error}"
-            ))
+            AppError::bad_request_cause(format!("Page {page_number} of the artwork could not be read. Export the PDF again and retry."), error)
         })?;
         page.flatten().map_err(|error| {
-            AppError::bad_request(format!(
-                "could not flatten printable annotations on PDF page {page_number}: {error}"
-            ))
+            AppError::bad_request_cause(format!("Comments or form fields on page {page_number} could not be flattened. Print or export the PDF to a new file, then try again."), error)
         })?;
         let completed = usize::try_from(page_index)
             .map_err(|_| AppError::Internal("invalid PDF page index".to_string()))?
@@ -99,16 +93,17 @@ pub(crate) fn flatten_annotations_for_export(
 pub(crate) fn flatten_annotations_path(
     pdfium: &Pdfium,
     path: &Path,
+    name: &str,
     progress: Option<ProgressCallback>,
 ) -> AppResult<()> {
     report(&progress, 28, "Opening source artwork")?;
-    let document = pdf_io::load_pdf_path(pdfium, path)?;
+    let document = pdf_io::load_pdf_path(pdfium, path, Some(name))?;
     let page_count = pdf_io::page_count(document.pages().len())?;
     validate_flatten_page_count(page_count)?;
     let mut has_annotations = false;
     for page_index in document.pages().as_range() {
         let page = document.pages().get(page_index).map_err(|error| {
-            AppError::bad_request(format!("could not inspect PDF annotations: {error}"))
+            AppError::bad_request_cause(crate::documents::unreadable_pdf_message(None), error)
         })?;
         has_annotations |= !page.annotations().is_empty();
         let completed = usize::try_from(page_index)
@@ -125,10 +120,10 @@ pub(crate) fn flatten_annotations_path(
     }
     for page_index in document.pages().as_range() {
         let mut page = document.pages().get(page_index).map_err(|error| {
-            AppError::bad_request(format!("could not inspect PDF annotations: {error}"))
+            AppError::bad_request_cause(crate::documents::unreadable_pdf_message(None), error)
         })?;
         page.flatten().map_err(|error| {
-            AppError::bad_request(format!("could not flatten printable annotations: {error}"))
+            AppError::bad_request_cause("Comments or form fields in the artwork could not be flattened. Print or export the PDF to a new file, then try again.", error)
         })?;
         let completed = usize::try_from(page_index)
             .map_err(|_| AppError::Internal("invalid PDF page index".to_string()))?
@@ -177,7 +172,7 @@ pub(crate) fn flatten_annotations_path(
 fn validate_flatten_page_count(page_count: usize) -> AppResult<()> {
     if page_count > MAX_SOURCE_PDF_PAGES {
         return Err(AppError::payload_too_large(format!(
-            "source PDFs are limited to {MAX_SOURCE_PDF_PAGES} pages"
+            "This artwork has more than {MAX_SOURCE_PDF_PAGES} pages. Use a shorter PDF."
         )));
     }
     Ok(())
@@ -190,7 +185,7 @@ pub(crate) fn export_clean_imposed_pdf(
 ) -> AppResult<ExportArtifact> {
     report(&progress, 42, "Reading source artwork")?;
     let mut document = LoDocument::load_mem(&file.bytes).map_err(|err| {
-        AppError::bad_request(format!("could not read PDF for imposition: {err}"))
+        AppError::bad_request_cause(crate::documents::lopdf_open_error_message(&err), err)
     })?;
     drop(file);
     export_loaded_document(&mut document, request, progress)
@@ -204,11 +199,13 @@ fn export_loaded_document(
     let source_page_ids = document.get_pages().into_values().collect::<Vec<_>>();
     let page_count = source_page_ids.len();
     if page_count == 0 {
-        return Err(AppError::bad_request("cannot export a PDF with no pages"));
+        return Err(AppError::bad_request(
+            "This artwork has no pages. Add a different file.",
+        ));
     }
     if page_count > MAX_SOURCE_PDF_PAGES {
         return Err(AppError::payload_too_large(format!(
-            "gang-up PDFs are limited to {MAX_SOURCE_PDF_PAGES} pages"
+            "This artwork has more than {MAX_SOURCE_PDF_PAGES} pages. Use a shorter PDF."
         )));
     }
 
@@ -233,7 +230,7 @@ pub(crate) fn export_clean_imposed_pdf_path(
 ) -> AppResult<ExportArtifact> {
     report(&progress, 42, "Reading source artwork")?;
     let mut document = LoDocument::load(path).map_err(|err| {
-        AppError::bad_request(format!("could not read PDF for imposition: {err}"))
+        AppError::bad_request_cause(crate::documents::lopdf_open_error_message(&err), err)
     })?;
     export_loaded_document(&mut document, request, progress)
 }
@@ -242,22 +239,23 @@ pub(crate) fn resolve_request_source_path(
     path: &Path,
     request: &mut LayoutRequest,
 ) -> AppResult<()> {
-    let document = LoDocument::load(path)
-        .map_err(|e| AppError::bad_request_cause("could not read source artwork", e))?;
+    let document = LoDocument::load(path).map_err(|e| {
+        AppError::bad_request_cause(crate::documents::lopdf_open_error_message(&e), e)
+    })?;
     resolve_request_source(&document, request)
 }
 
 fn resolve_request_source(document: &LoDocument, request: &mut LayoutRequest) -> AppResult<()> {
     let pages = document.get_pages();
     if pages.is_empty() || pages.len() > MAX_SOURCE_PDF_PAGES {
-        return Err(AppError::bad_request("invalid source page count"));
+        return Err(AppError::invalid_request("invalid source page count"));
     }
     if request
         .source_bleed_override
         .is_some_and(|b| !b.is_finite() || !(0.001..=1.0).contains(&b))
     {
         return Err(AppError::bad_request(
-            "source bleed override must be from 0.001 to 1 inch",
+            "PDF bleed per side must be from 0.001 to 1 inch.",
         ));
     }
     let mut source_pages = Vec::with_capacity(pages.len());
@@ -270,7 +268,8 @@ fn resolve_request_source(document: &LoDocument, request: &mut LayoutRequest) ->
             first = Some(geometry);
         }
     }
-    let first = first.ok_or_else(|| AppError::bad_request("source PDF has no pages"))?;
+    let first = first
+        .ok_or_else(|| AppError::bad_request("This artwork has no pages. Add a different file."))?;
     request.source_pages = source_pages;
     request.source_pdf_size = first.size;
     request.source_trim_box = first.trim_box;
@@ -294,7 +293,7 @@ fn validate_resolved_source_bleed(
         || (geometry.size.height - expected_height).abs() > PAGE_SIZE_TOLERANCE_IN
     {
         return Err(AppError::bad_request(format!(
-            "source PDF does not contain {amount:.4} in of artwork outside every finished edge"
+            "The artwork doesn't extend {amount:.4} in past the cut line on every edge. Lower the PDF bleed, or choose Scale to add bleed."
         )));
     }
     Ok(())
@@ -319,7 +318,9 @@ fn compose_shared_resource_imposition(
     progress: Option<ProgressCallback>,
 ) -> AppResult<Vec<u8>> {
     if source_page_ids.is_empty() {
-        return Err(AppError::bad_request("cannot export a PDF with no pages"));
+        return Err(AppError::bad_request(
+            "This artwork has no pages. Add a different file.",
+        ));
     }
 
     let pages_id = document
@@ -425,7 +426,7 @@ fn compose_shared_resource_imposition(
 fn output_page_count(sheets_required: usize, duplex: bool) -> AppResult<usize> {
     let sides_per_sheet = if duplex { 2 } else { 1 };
     sheets_required.checked_mul(sides_per_sheet).ok_or_else(|| {
-        AppError::payload_too_large("imposed PDF would contain too many output pages")
+        AppError::payload_too_large("This layout would make too many sheets. Lower the copies or fit more pieces per sheet.")
     })
 }
 
@@ -491,7 +492,7 @@ fn account_decoded_stream(stream: &Stream, decoded_content_budget: &mut usize) -
     *decoded_content_budget = decoded_content_budget
         .checked_sub(decoded.len())
         .ok_or_else(|| {
-            AppError::payload_too_large("source PDF decoded page content exceeds the export limit")
+            AppError::payload_too_large("The artwork has too much page content to impose here. Flatten or simplify the PDF, then try again.")
         })?;
     Ok(())
 }
@@ -518,17 +519,17 @@ fn combined_page_content(
             .get_object(content_id)
             .and_then(Object::as_stream)
             .map_err(|err| {
-                AppError::bad_request(format!("source page content is not a valid stream: {err}"))
+                AppError::bad_request_cause(crate::documents::unreadable_pdf_message(None), err)
             })?;
         let remaining = MAX_COMBINED_PAGE_CONTENT_BYTES
             .checked_sub(content.len().saturating_add(1))
-            .ok_or_else(|| AppError::payload_too_large("source page content is too large"))?;
+            .ok_or_else(|| AppError::payload_too_large("The artwork has too much page content to impose here. Flatten or simplify the PDF, then try again."))?;
         let decoded = decode_page_content_stream(stream, remaining)?;
         *decoded_content_budget = decoded_content_budget
             .checked_sub(decoded.len())
             .ok_or_else(|| {
                 AppError::payload_too_large(
-                    "source PDF decoded page content exceeds the export limit",
+                    "The artwork has too much page content to impose here. Flatten or simplify the PDF, then try again.",
                 )
             })?;
         content.extend_from_slice(&decoded);
@@ -646,30 +647,32 @@ fn add_shared_resource_sheet(
 
 fn validate_source_page_count(page_count: usize, layout: &LayoutResult) -> AppResult<()> {
     if page_count == 0 {
-        return Err(AppError::bad_request("cannot export a PDF with no pages"));
+        return Err(AppError::bad_request(
+            "This artwork has no pages. Add a different file.",
+        ));
     }
     if layout.duplex.is_some() {
         match layout.imposition_mode {
             ImpositionMode::Repeat if page_count < 2 => {
                 return Err(AppError::bad_request(
-                    "double-sided gang-up export requires a source PDF with at least two pages",
+                    "Double-sided printing needs at least two artwork pages: a front and a back.",
                 ));
             }
             ImpositionMode::Repeat
                 if layout.impression_quantities.is_some() && !page_count.is_multiple_of(2) =>
             {
                 return Err(AppError::bad_request(
-                    "double-sided repeat imposition requires an even source page count",
+                    "Double-sided printing needs an even number of artwork pages: one front and one back per pair.",
                 ));
             }
             ImpositionMode::Unique if page_count < 2 => {
                 return Err(AppError::bad_request(
-                    "double-sided unique imposition requires at least two source pages",
+                    "Double-sided printing needs at least two artwork pages: a front and a back.",
                 ));
             }
             ImpositionMode::Unique if !page_count.is_multiple_of(2) => {
                 return Err(AppError::bad_request(
-                    "double-sided unique imposition requires an even source page count",
+                    "Double-sided printing needs an even number of artwork pages: one front and one back per pair.",
                 ));
             }
             _ => {}
@@ -1360,7 +1363,7 @@ mod tests {
 
         let error = output_page_count(usize::MAX, true).unwrap_err();
         assert!(matches!(error, AppError::PayloadTooLarge(_)));
-        assert!(error.to_string().contains("too many output pages"));
+        assert!(error.to_string().contains("too many sheets"));
     }
 
     #[test]
@@ -1446,7 +1449,7 @@ mod tests {
         let error = create_source_form(&mut source, page_id, &mut budget, None).unwrap_err();
         assert!(error
             .to_string()
-            .contains("unsupported multi-stream content encoding"));
+            .contains("uses a format this tool can't process"));
     }
 
     #[test]
@@ -1596,7 +1599,7 @@ mod tests {
         let err = validate_source_page_count(1, &layout).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "double-sided gang-up export requires a source PDF with at least two pages"
+            "Double-sided printing needs at least two artwork pages: a front and a back."
         );
     }
 

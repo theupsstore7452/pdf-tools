@@ -5,8 +5,10 @@ import Bytes exposing (Bytes)
 import Da.Dropdown as Dropdown
 import Da.Reorderable as Reorderable
 import Dict exposing (Dict)
+import Failure exposing (Failure)
 import File exposing (File)
 import Http
+import Imposition
 import Json.Decode as D
 import Time
 
@@ -41,7 +43,7 @@ type alias Display =
 
 
 type alias Toast =
-    { id : Int, message : String, kind : String }
+    { id : Int, message : String, kind : String, retry : Bool }
 
 
 type alias YardProof =
@@ -101,12 +103,12 @@ type alias Model =
     , pageLoading : Bool
     , pageError : String
     , pageOrderState : Reorderable.State
-    , sizeInput : Maybe A.SizeInches
     , sizeNotice : String
     , source : Maybe A.PreparedSourceResponse
     , revision : Int
     , layout : Maybe A.LayoutResult
     , layoutReady : Bool
+    , layoutError : String
     , display : Maybe Display
     , previewToken : Int
     , previewLoading : Bool
@@ -122,17 +124,19 @@ type alias Model =
     , autoFinishedSize : Bool
     , drafts : Dict String String
     , quantityDrafts : Dict Int String
+    , quantitySnapshot : Maybe QuantitySnapshot
     , repeatSingle : List Int
     , repeatDouble : List Int
     , selectedPage : Int
     , selectedImpression : Maybe Int
     , artworkMenu : Maybe Int
-    , perArtwork : Bool
     , theme : String
     , dialog : String
     , rangeDraft : String
+    , rangeChecked : Bool
     , bulkDraft : String
     , savedName : String
+    , nameError : String
     , editingPreset : Maybe String
     , presets : List A.GangUpPreset
     , recent : List A.RecentGangUpJob
@@ -140,12 +144,20 @@ type alias Model =
     , workspaceMenu : Bool
     , presetsOpen : Bool
     , dropdowns : Dict String Dropdown.State
+    , focusAfter : String
     }
+
+
+{-| Copy quantities as they were when the quantities dialog opened, restored
+when the dialog is dismissed without Done.
+-}
+type alias QuantitySnapshot =
+    { impressionQuantities : Maybe (List Int), quantityRequested : Int, drafts : Dict Int String }
 
 
 type Msg
     = Uploaded Http.Progress
-    | Discarded String (Result Http.Error A.PreparedSourceResponse)
+    | Discarded String (Result Failure A.PreparedSourceResponse)
     | OpenPages
     | ClosePages
     | ApplyPageOrder
@@ -155,16 +167,16 @@ type Msg
     | PagePosition String
     | MovePage
     | PageOrderChanged Reorderable.Change
-    | YardSource Int (Result Http.Error String)
+    | YardSource Int (Result Failure String)
     | YardPage Int
     | RetryYardProof
-    | WorkspacePrepared Int (Result Http.Error ( String, Int ))
-    | OrderedSource Int (Result Http.Error A.PreparedSourceResponse)
-    | WorkspaceDiscarded String (Result Http.Error String)
+    | WorkspacePrepared Int (Result Failure ( String, Int ))
+    | OrderedSource Int (Result Failure A.PreparedSourceResponse)
+    | WorkspaceDiscarded String (Result Failure String)
     | Browse Bool
     | Picked Bool File (List File)
     | Dropped (List File)
-    | Inspected Int Int (Result Http.Error Int)
+    | Inspected Int Int (Result Failure Int)
     | Remove Int
     | Reordered Reorderable.Change
     | SetWorkspaceMenu Bool
@@ -175,16 +187,16 @@ type Msg
     | Field String String
     | DropdownChanged String String Dropdown.Change
     | Quantity Int String
-    | CropAnchor Float Float
     | RotateArtwork Int Int
-    | RotateAllArtwork Int
     | SelectImpression Int Int
     | SetStep Int
     | SetRail String
     | Toggle String
     | OpenDialog String
     | CloseDialog
+    | DoneDialog
     | ApplyDialog
+    | CheckRange
     | Clear
     | Cancel
     | Retry
@@ -194,25 +206,25 @@ type Msg
     | ConnectorStatus Int (Result Http.Error Bool)
     | SendYard
     | YardSent Int (Result Http.Error String)
-    | YardExported Int YardDestination String (Result Http.Error Bytes)
-    | Created Int String (Result Http.Error String)
+    | YardExported Int YardDestination String (Result Failure Bytes)
+    | Created Int String (Result Failure String)
     | Poll Int String
-    | Polled Int String (Result Http.Error String)
-    | Prepared Int (Result Http.Error A.PreparedSourceResponse)
+    | Polled Int String (Result Failure String)
+    | Prepared Int (Result Failure A.PreparedSourceResponse)
     | LayoutDue Int
-    | LaidOut Int (Result Http.Error A.LayoutResult)
+    | LaidOut Int (Result Failure A.LayoutResult)
     | BrowserEvent D.Value
     | Navigate Int Bool
     | SetPreviewZoom Int
     | FitPreview
     | TogglePreviewGuides
     | Lease Time.Posix
-    | Catalog String (Result Http.Error D.Value)
+    | Catalog String (Result Failure D.Value)
     | ApplyPreset String
     | ApplySaved String String
     | Save String
     | DeleteSaved String String
-    | Saved String (Result Http.Error D.Value)
+    | Saved String (Result Failure D.Value)
     | DismissToast Int
     | NoOp
 
@@ -265,9 +277,47 @@ operations files =
         [ Impose ]
 
 
+{-| Plain decimal inches such as 24, 14.25 or .5. Surrounding spaces are
+ignored; exponents, signs and a trailing decimal point are not accepted.
+-}
+parseYardDimension : String -> Maybe Float
+parseYardDimension draft =
+    let
+        trimmed =
+            String.trim draft
+
+        digits part =
+            part /= "" && String.all Char.isDigit part
+
+        wellFormed =
+            case String.split "." trimmed of
+                [ whole ] ->
+                    digits whole
+
+                [ whole, fraction ] ->
+                    (whole == "" || digits whole) && digits fraction
+
+                _ ->
+                    False
+    in
+    if wellFormed then
+        String.toFloat trimmed
+            |> Maybe.andThen
+                (\n ->
+                    if n > 0 && n <= 199.5 then
+                        Just n
+
+                    else
+                        Nothing
+                )
+
+    else
+        Nothing
+
+
 validYardDimension : String -> Bool
 validYardDimension draft =
-    String.toFloat draft |> Maybe.map (\n -> n > 0 && n <= 199.5) |> Maybe.withDefault False
+    parseYardDimension draft /= Nothing
 
 
 yardPresets : List ( Int, Int )
@@ -287,7 +337,15 @@ yardDimensions m =
             ( String.fromInt w, String.fromInt h )
 
         Nothing ->
-            ( m.yardWidth, m.yardHeight )
+            ( normalizedYardDimension m.yardWidth, normalizedYardDimension m.yardHeight )
+
+
+{-| A valid custom dimension in canonical form (" 12.50 " becomes "12.5"), so
+only parsed numbers reach SVG attributes and export requests.
+-}
+normalizedYardDimension : String -> String
+normalizedYardDimension draft =
+    parseYardDimension draft |> Maybe.map String.fromFloat |> Maybe.withDefault (String.trim draft)
 
 
 validYardSettings : Model -> Bool
@@ -307,3 +365,30 @@ canSendYard m =
 
         _ ->
             False
+
+
+{-| Why a finished size the person chose (typed, from a preset or a saved
+setup) cannot be laid out on the current sheet. Such a size is never changed
+automatically.
+-}
+sizeOverflow : Model -> Maybe String
+sizeOverflow m =
+    let
+        r =
+            m.request
+
+        fitted =
+            Imposition.fitToSheet r
+    in
+    if m.autoFinishedSize || not (m.chosenWidth && m.chosenHeight) || fitted.finishedCutSize == r.finishedCutSize then
+        Nothing
+
+    else
+        Just
+            (Imposition.dimensions r.finishedCutSize
+                ++ " doesn't fit this "
+                ++ Imposition.dimensions r.parentSheetSize
+                ++ " sheet. Enter a smaller size or choose a larger sheet. The largest that fits is "
+                ++ Imposition.dimensions fitted.finishedCutSize
+                ++ "."
+            )

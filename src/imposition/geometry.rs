@@ -150,10 +150,7 @@ fn optional_page_integer(
     dereference_object(document, &value)
         .and_then(Object::as_i64)
         .map_err(|error| {
-            AppError::bad_request(format!(
-                "source PDF has an invalid {} value: {error}",
-                String::from_utf8_lossy(key)
-            ))
+            AppError::bad_request_cause(crate::documents::unreadable_pdf_message(None), error)
         })
 }
 
@@ -170,10 +167,7 @@ fn optional_page_number(
         .and_then(Object::as_float)
         .map(f64::from)
         .map_err(|error| {
-            AppError::bad_request(format!(
-                "source PDF has an invalid {} value: {error}",
-                String::from_utf8_lossy(key)
-            ))
+            AppError::bad_request_cause(crate::documents::unreadable_pdf_message(None), error)
         })
 }
 
@@ -190,11 +184,15 @@ pub(crate) fn source_page_geometry_from_parts(
         user_unit,
     } = parts;
     if !user_unit.is_finite() || user_unit <= 0.0 {
-        return Err(AppError::bad_request("source PDF has an invalid user unit"));
+        return Err(AppError::bad_request(
+            "The artwork has an invalid page size. Export the PDF again and retry.",
+        ));
     }
-    let fallback_points = crop
-        .or(media)
-        .ok_or_else(|| AppError::bad_request("source PDF page has no media box"))?;
+    let fallback_points = crop.or(media).ok_or_else(|| {
+        AppError::bad_request(
+            "The artwork has an invalid page size. Export the PDF again and retry.",
+        )
+    })?;
     let finished_points = trim.or(crop).unwrap_or(fallback_points);
     let (page_box, effective_finished_points) = resolved_artwork_points(
         &parts,
@@ -208,7 +206,7 @@ pub(crate) fn source_page_geometry_from_parts(
     let height = (top - bottom) * user_unit;
     if width <= 0.0 || height <= 0.0 {
         return Err(AppError::bad_request(
-            "source PDF page has an invalid page box",
+            "The artwork has an invalid page size. Export the PDF again and retry.",
         ));
     }
     let (form_width, form_height, normalization) = match rotation {
@@ -260,11 +258,9 @@ pub(crate) fn source_page_geometry_from_parts(
                 -left * user_unit,
             ],
         ),
-        _ => {
-            return Err(AppError::bad_request(
-                "source PDF page rotation must be a multiple of 90 degrees",
-            ))
-        }
+        _ => return Err(AppError::bad_request(
+            "The artwork has a page rotated at an unusual angle. Export the PDF again and retry.",
+        )),
     };
 
     let normalized_box = |points: [f64; 4]| transformed_box(points, normalization);
@@ -316,12 +312,12 @@ fn resolved_artwork_points(
             let requested = expanded_box(finished, inset_points);
             let Some(media) = media else {
                 return Err(AppError::bad_request(
-                    "source PDF has no media box containing the requested bleed",
+                    "The artwork doesn't extend past the cut line far enough for that bleed. Lower the PDF bleed, or choose Scale to add bleed.",
                 ));
             };
             if !box_contains(media, requested) {
                 return Err(AppError::bad_request(format!(
-                    "source PDF does not contain {amount:.4} in of artwork outside every finished edge"
+                    "The artwork doesn't extend {amount:.4} in past the cut line on every edge. Lower the PDF bleed, or choose Scale to add bleed."
                 )));
             }
             return Ok((requested, finished));
@@ -334,7 +330,7 @@ fn resolved_artwork_points(
     if let Some(bleed) = bleed {
         if !box_contains(bleed, finished) {
             return Err(AppError::bad_request(
-                "source PDF bleed box does not contain the finished boundary",
+                "The artwork bleed area is smaller than its trim size. Export the PDF again with bleed and retry.",
             ));
         }
         return Ok((bleed, finished));
@@ -406,7 +402,7 @@ fn inset_box(outer: [f64; 4], amount: f64) -> AppResult<[f64; 4]> {
     ];
     if inner[2] <= inner[0] || inner[3] <= inner[1] {
         return Err(AppError::bad_request(
-            "source bleed override leaves no valid finished size",
+            "That PDF bleed is larger than the artwork. Enter a smaller PDF bleed.",
         ));
     }
     Ok(inner)
@@ -429,7 +425,7 @@ pub(super) fn transformed_box(points: [f64; 4], matrix: [f64; 6]) -> AppResult<P
     let [left, bottom, right, top] = points;
     if right <= left || top <= bottom {
         return Err(AppError::bad_request(
-            "source PDF page has an invalid page box",
+            "The artwork has an invalid page size. Export the PDF again and retry.",
         ));
     }
     let corners = [
@@ -481,11 +477,11 @@ pub(crate) fn inherited_page_attribute(
     loop {
         if !visited.insert(current_id) {
             return Err(AppError::bad_request(
-                "source PDF page tree contains a cycle",
+                "The artwork could not be read. It may be damaged; export it again and retry.",
             ));
         }
         let node = document.get_dictionary(current_id).map_err(|err| {
-            AppError::bad_request(format!("could not read source PDF page tree: {err}"))
+            AppError::bad_request_cause(crate::documents::unreadable_pdf_message(None), err)
         })?;
         if let Ok(value) = node.get(key) {
             return Ok(Some(value.clone()));
@@ -511,11 +507,14 @@ fn page_box_points(document: &LoDocument, object: &Object) -> AppResult<[f64; 4]
     let array = dereference_object(document, object)
         .and_then(Object::as_array)
         .map_err(|err| {
-            AppError::bad_request(format!("source PDF has an invalid page box: {err}"))
+            AppError::bad_request_cause(
+                "The artwork has an invalid page size. Export the PDF again and retry.",
+                err,
+            )
         })?;
     if array.len() != 4 {
         return Err(AppError::bad_request(
-            "source PDF page box must contain four numbers",
+            "The artwork has an invalid page size. Export the PDF again and retry.",
         ));
     }
     let mut points = [0.0; 4];
@@ -524,13 +523,16 @@ fn page_box_points(document: &LoDocument, object: &Object) -> AppResult<[f64; 4]
             dereference_object(document, value)
                 .and_then(Object::as_float)
                 .map_err(|err| {
-                    AppError::bad_request(format!("source PDF has an invalid page box: {err}"))
+                    AppError::bad_request_cause(
+                        "The artwork has an invalid page size. Export the PDF again and retry.",
+                        err,
+                    )
                 })?,
         );
     }
     if points.iter().any(|point| !point.is_finite()) {
         return Err(AppError::bad_request(
-            "source PDF page box must contain finite numbers",
+            "The artwork has an invalid page size. Export the PDF again and retry.",
         ));
     }
     Ok(points)
@@ -585,7 +587,7 @@ mod tests {
         assert!(source_page_geometry(&invalid_rotation, page)
             .unwrap_err()
             .to_string()
-            .contains("Rotate"));
+            .contains("could not be read"));
 
         let mut invalid_user_unit = LoDocument::with_version("1.7");
         let page = invalid_user_unit.add_object(dictionary! {
@@ -596,7 +598,7 @@ mod tests {
         assert!(source_page_geometry(&invalid_user_unit, page)
             .unwrap_err()
             .to_string()
-            .contains("UserUnit"));
+            .contains("could not be read"));
     }
 
     #[test]

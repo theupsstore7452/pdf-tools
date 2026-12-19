@@ -62,41 +62,42 @@ pub(crate) fn prepare_artwork_preview(
         .is_some_and(|amount| !amount.is_finite() || !(0.001..=1.0).contains(&amount))
     {
         return Err(AppError::bad_request(
-            "source bleed override must be from 0.001 to 1 inch",
+            "PDF bleed per side must be from 0.001 to 1 inch.",
         ));
     }
     if page_numbers.is_empty() || page_numbers.len() > 4 {
-        return Err(AppError::bad_request(
+        return Err(AppError::invalid_request(
             "preview batches require from 1 to 4 pages",
         ));
     }
     let mut seen = std::collections::HashSet::new();
     if page_numbers.iter().any(|n| *n == 0 || !seen.insert(*n)) {
-        return Err(AppError::bad_request(
+        return Err(AppError::invalid_request(
             "preview pages must be distinct positive page numbers",
         ));
     }
-    let mut document = LoDocument::load(path)
-        .map_err(|e| AppError::bad_request_cause("could not read preview source", e))?;
+    let mut document = LoDocument::load(path).map_err(|e| {
+        AppError::bad_request_cause(crate::documents::unreadable_pdf_message(None), e)
+    })?;
     let pages = document.get_pages();
     if pages.is_empty() || pages.len() > MAX_SOURCE_PDF_PAGES {
-        return Err(AppError::bad_request("invalid source page count"));
+        return Err(AppError::invalid_request("invalid source page count"));
     }
     for number in page_numbers {
         let key = u32::try_from(*number)
-            .map_err(|_| AppError::bad_request("preview page is out of range"))?;
+            .map_err(|_| AppError::invalid_request("preview page is out of range"))?;
         let id = *pages
             .get(&key)
-            .ok_or_else(|| AppError::bad_request("preview page is out of range"))?;
+            .ok_or_else(|| AppError::invalid_request("preview page is out of range"))?;
         let geometry = source_page_geometry_with_bleed(&document, id, source_bleed_override)?;
         let bounds = geometry
             .page_box
             .into_iter()
             .map(lopdf::Object::from)
             .collect::<Vec<_>>();
-        let page = document
-            .get_dictionary_mut(id)
-            .map_err(|e| AppError::bad_request_cause("invalid preview page", e))?;
+        let page = document.get_dictionary_mut(id).map_err(|e| {
+            AppError::bad_request_cause(crate::documents::unreadable_pdf_message(None), e)
+        })?;
         page.set("MediaBox", bounds.clone());
         page.set("CropBox", bounds);
     }
@@ -143,9 +144,13 @@ pub(crate) fn analyze_pdf(
     report(&progress, 35, "Reading PDF structure")?;
     let UploadFile { filename, bytes } = file;
     let structural_document = LoDocument::load_mem(&bytes).map_err(|error| {
-        AppError::bad_request_cause("could not inspect source PDF structure", error)
+        AppError::bad_request_cause(crate::documents::lopdf_open_error_message(&error), error)
     })?;
-    let renderable_page_count = pdf_io::page_count(pdf_io::load_pdf(pdfium, bytes)?.pages().len())?;
+    let renderable_page_count = pdf_io::page_count(
+        pdf_io::load_pdf(pdfium, bytes, Some(&filename))?
+            .pages()
+            .len(),
+    )?;
     analyze_loaded(
         filename,
         structural_document,
@@ -163,7 +168,7 @@ pub(crate) fn analyze_pdf_structural(
     report(&progress, 35, "Reading PDF structure")?;
     let UploadFile { filename, bytes } = file;
     let structural_document = LoDocument::load_mem(&bytes).map_err(|error| {
-        AppError::bad_request_cause("could not inspect source PDF structure", error)
+        AppError::bad_request_cause(crate::documents::lopdf_open_error_message(&error), error)
     })?;
     analyze_loaded(filename, structural_document, None, presets, progress)
 }
@@ -176,7 +181,7 @@ pub(crate) fn analyze_pdf_path_structural(
 ) -> AppResult<PdfAnalysis> {
     report(&progress, 35, "Reading PDF structure")?;
     let structural_document = LoDocument::load(path).map_err(|error| {
-        AppError::bad_request_cause("could not inspect source PDF structure", error)
+        AppError::bad_request_cause(crate::documents::lopdf_open_error_message(&error), error)
     })?;
     analyze_loaded(filename, structural_document, None, presets, progress)
 }
@@ -191,15 +196,17 @@ fn analyze_loaded(
     let page_count = structural_document.get_pages().len();
     if renderable_page_count.is_some_and(|renderable| renderable != page_count) {
         return Err(AppError::bad_request(
-            "source PDF page tree is inconsistent",
+            "The artwork could not be read. It may be damaged; export it again and retry.",
         ));
     }
     if page_count == 0 {
-        return Err(AppError::bad_request("PDF has no pages to inspect"));
+        return Err(AppError::bad_request(
+            "This artwork has no pages. Add a different file.",
+        ));
     }
     if page_count > MAX_SOURCE_PDF_PAGES {
         return Err(AppError::payload_too_large(format!(
-            "gang-up PDFs are limited to {MAX_SOURCE_PDF_PAGES} pages"
+            "This artwork has more than {MAX_SOURCE_PDF_PAGES} pages. Use a shorter PDF."
         )));
     }
 
@@ -214,13 +221,13 @@ fn analyze_loaded(
         .collect::<Vec<_>>();
     if page_ids.len() != page_count {
         return Err(AppError::bad_request(
-            "source PDF page tree is inconsistent",
+            "The artwork could not be read. It may be damaged; export it again and retry.",
         ));
     }
     let first_page_id = page_ids
         .first()
         .copied()
-        .ok_or_else(|| AppError::bad_request("PDF has no pages to inspect"))?;
+        .ok_or_else(|| AppError::bad_request("This artwork has no pages. Add a different file."))?;
     let first_geometry =
         source_page_geometry_with_bleed(&structural_document, first_page_id, None)?;
     let source_pdf_size = first_geometry.size;
@@ -230,10 +237,11 @@ fn analyze_loaded(
         &first_geometry,
     )?];
     for page_number in 2..=page_count {
-        let page_id = page_ids
-            .get(page_number - 1)
-            .copied()
-            .ok_or_else(|| AppError::bad_request("source PDF page tree is inconsistent"))?;
+        let page_id = page_ids.get(page_number - 1).copied().ok_or_else(|| {
+            AppError::bad_request(
+                "The artwork could not be read. It may be damaged; export it again and retry.",
+            )
+        })?;
         let geometry = source_page_geometry_with_bleed(&structural_document, page_id, None)?;
         source_pages.push(page_metadata(&structural_document, page_id, &geometry)?);
         report(

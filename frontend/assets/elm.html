@@ -1,16 +1,21 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="description" content="Convert, split, merge, and impose PDFs."><title>PDF Tools</title>
 <script>
 { let theme; try { theme=localStorage.getItem('pdf-tools-theme'); } catch (_) {} document.documentElement.dataset.theme=theme==='dark'? 'dark':'light'; }
 </script>
+<style>
+/* Same layer order as app.css (build.mjs); this sheet comes first, so it fixes the order. The
+   startup paint sits below every app.css layer; its colors must equal the --bg/--text tokens
+   in styles.css (build.mjs checks). #app-startup is unstyled by app.css and stays unlayered. */
+@layer startup, da, app;
+@layer startup { :root{background:#f5f8f8;color:#202020;font-family:system-ui} :root[data-theme=dark]{background:#171717;color:#ededed} body{margin:0} }
+#app-startup{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;width:min(28rem,calc(100% - 2rem))} #app-startup[hidden]{display:none} #app-startup button{padding:.75rem 1.5rem}
+</style>
 <link rel="modulepreload" href="__ASSETS__/da-components.js">
 <link id="app-styles" rel="preload" as="style" href="__ASSETS__/app.css">
-<style>
-:root{background:#f5f8f8;color:#202020;font-family:system-ui} :root[data-theme=dark]{background:#171717;color:#ededed} body{margin:0} #app-startup{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;width:min(28rem,calc(100% - 2rem))} #app-startup[hidden]{display:none} #app-startup button{padding:.75rem 1.5rem}
-</style>
 </head>
 <body>
 <div id="app"></div>

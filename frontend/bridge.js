@@ -16,10 +16,19 @@ export function connect(app) {
     if (item.dataset.artworkDisabled === 'true') return;
     send({action:'artworkMenu', page:Number(item.dataset.artworkPage), index:Number(item.dataset.impressionIndex), x, y, trigger:item.id});
   };
-  document.addEventListener('focusout',event => {
-    const sizes = ['finished-width','finished-height'];
-    if (sizes.includes(event.target.id) && !sizes.includes(event.relatedTarget?.id)) send({action:'finishedSizeCommitted'});
-  });
+  // HTTP status of a failed fetch, so Elm can choose the message and whether
+  // Retry can help: 0 means the server was not reached, -1 an invalid response.
+  const statusOf = error => error.status ?? (error instanceof TypeError ? 0 : -1);
+  // Move focus to a rendered control. A target inside a collapsed disclosure
+  // focuses that disclosure's summary instead of an invisible element.
+  const focusTarget = ({id, selector}) => {
+    let element = document.getElementById(id);
+    if (element && selector) element = element.querySelector(selector) ?? element;
+    if (!element) return;
+    const collapsed = [...document.querySelectorAll('details:not([open])')].find(details => details.contains(element) && element !== details.querySelector(':scope > summary'));
+    (collapsed?.querySelector(':scope > summary') ?? element).focus();
+  };
+  const focusLost = () => !document.activeElement || document.activeElement === document.body || !document.activeElement.isConnected;
   document.addEventListener('contextmenu', event => {
     const item = event.target.closest('.sheet-item');
     if (!item) return;
@@ -27,12 +36,31 @@ export function connect(app) {
     const bounds = item.querySelector('.piece-hit-area').getBoundingClientRect();
     openArtworkMenu(item, event.clientX || bounds.x, event.clientY || bounds.y);
   });
+  // The visible "Rotate page" button opens the same menu below itself; touch
+  // browsers such as iOS Safari never fire contextmenu on a long press.
+  document.addEventListener('click', event => {
+    const button = event.target.closest('#artwork-options');
+    if (!button || button.disabled) return;
+    const bounds = button.getBoundingClientRect();
+    openArtworkMenu(button, bounds.x, bounds.bottom + 4);
+  });
   document.addEventListener('keydown', event => {
     const item = event.target.closest('.sheet-item');
     if (item && (['ContextMenu','Enter',' '].includes(event.key) || (event.shiftKey && event.key === 'F10'))) {
       event.preventDefault();
       const bounds = item.querySelector('.piece-hit-area').getBoundingClientRect();
       openArtworkMenu(item, bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+      return;
+    }
+    // Sheet pieces are one tab stop; arrow keys, Home and End move between
+    // them in sheet order. Focusing a piece selects it.
+    if (item && ['ArrowRight','ArrowDown','ArrowLeft','ArrowUp','Home','End'].includes(event.key) && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      const items = [...item.ownerSVGElement.querySelectorAll('.sheet-item')];
+      const index = items.indexOf(item);
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+        : Math.max(0, Math.min(items.length - 1, index + (['ArrowRight','ArrowDown'].includes(event.key) ? 1 : -1)));
+      event.preventDefault();
+      items[next]?.focus();
       return;
     }
     const menu = event.target.closest('#artwork-context-menu');
@@ -180,7 +208,8 @@ export function connect(app) {
         });
         if (!response.ok) {
           const message = await response.text();
-          const error = new Error(message || `Preview failed (${response.status}).`);
+          const error = new Error(message);
+          error.status = response.status;
           error.permanent = response.status < 500 && response.status !== 429;
           throw error;
         }
@@ -235,7 +264,7 @@ export function connect(app) {
       send({action:'pageThumbnails',token,urls});
       while (pageCache.size>24) {const key=pageCache.keys().next().value;URL.revokeObjectURL(pageCache.get(key).url);pageCache.delete(key);}
     } catch(error) {
-      if (!controller.signal.aborted) send({action:'pageThumbnailsError',token,message:error.message || 'Could not load page thumbnails. You can still reorder by the page labels.'});
+      if (!controller.signal.aborted) send({action:'pageThumbnailsError',token,status:statusOf(error),message:error.message});
     }
   }
   async function preview(command) {
@@ -268,7 +297,7 @@ export function connect(app) {
         send({action:'yardPreview',source,token,url:urls[0].url});
       } else send({action:'preview',token,urls});
     } catch(error) {
-      if (!controller.signal.aborted) send({action:yard ? 'yardPreview' : 'previewError',source,token,message:error.message});
+      if (!controller.signal.aborted) send({action:yard ? 'yardPreview' : 'previewError',source,token,error:true,status:statusOf(error),message:error.message});
       evict();
     }
   }
@@ -278,7 +307,7 @@ export function connect(app) {
     downloadController = controller;
     try {
       const response = await fetch(url,{signal:controller.signal});
-      if (!response.ok) throw new Error(await response.text());
+      if (!response.ok) throw Object.assign(new Error(await response.text()), {status:response.status});
       const blob = await response.blob();
       if (controller.signal.aborted || token !== identity) return;
       const objectUrl = URL.createObjectURL(blob);
@@ -287,7 +316,7 @@ export function connect(app) {
       setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
       send({action:'downloadDone',token,filename});
       if (/^jobs\/[^/]+\/download$/.test(url)) void fetch(url.replace('/download',''), {method:'DELETE'}).catch(() => {});
-    } catch(error) { if (!controller.signal.aborted && token === identity) send({action:'downloadError',token,message:error.message || 'Download failed. Retry.'}); }
+    } catch(error) { if (!controller.signal.aborted && token === identity) send({action:'downloadError',token,status:statusOf(error),message:error.message}); }
   }
   app.ports.resources.subscribe(command => {
     switch(command.action) {
@@ -326,7 +355,9 @@ export function connect(app) {
         try { localStorage.setItem('pdf-tools-theme', command.value); }
         catch (_) { send({action:'themeStorageError'}); }
         break;
-      case 'focus': requestAnimationFrame(() => document.getElementById(command.id)?.focus()); break;
+      case 'focus': requestAnimationFrame(() => focusTarget(command)); break;
+      // After busy work, return focus only if the focused control went away.
+      case 'restoreFocus': requestAnimationFrame(() => { if (focusLost()) focusTarget(command); }); break;
       case 'dialog':
       case 'closeDialog':
         // Da.Dialog's adapter owns modality and focus restoration.
@@ -343,24 +374,6 @@ export function connect(app) {
     event.preventDefault(); event.stopPropagation();
     document.querySelector('.elm-shell')?.dispatchEvent(new CustomEvent('elm-files',{detail:files,bubbles:true}));
   },true);
-  let drag;
-  document.addEventListener('pointerdown',event => {
-    const editor = event.target.closest('.elm-crop-editor');
-    if (!editor || editor.closest('fieldset')?.disabled) return;
-    const bounds = editor.getBoundingClientRect();
-    drag = {editor, x:event.clientX, y:event.clientY, bounds, px:Number(editor.dataset.cropX), py:Number(editor.dataset.cropY), tx:Number(editor.dataset.travelX), ty:Number(editor.dataset.travelY), w:Number(editor.dataset.cutWidth), h:Number(editor.dataset.cutHeight)};
-    editor.setPointerCapture(event.pointerId); event.preventDefault();
-  });
-  document.addEventListener('pointermove',event => {
-    if (!drag) return;
-    const d = drag;
-    const scale = Math.min(d.bounds.width / d.w,d.bounds.height / d.h);
-    const x = Math.abs(d.tx) > .001 ? Math.min(1,Math.max(0,d.px + (event.clientX - d.x) / scale / d.tx)) : d.px;
-    const y = Math.abs(d.ty) > .001 ? Math.min(1,Math.max(0,d.py + (event.clientY - d.y) / scale / d.ty)) : d.py;
-    send({action:'crop',x,y});
-  });
-  document.addEventListener('pointerup',() => { drag = undefined; });
-  document.addEventListener('pointercancel',() => { drag = undefined; });
   window.addEventListener('pagehide',() => {
     clearPageThumbnails();
     if (yardSource) void fetch(`gang-up/sources/${encodeURIComponent(yardSource)}`,{method:'DELETE',keepalive:true});
@@ -369,4 +382,7 @@ export function connect(app) {
     clear();
     if (activeSource) void fetch(`gang-up/sources/${encodeURIComponent(activeSource)}`,{method:'DELETE',keepalive:true});
   });
+  // pagehide released the server sources and revoked preview URLs above, so a
+  // page restored from the back/forward cache must start again.
+  window.addEventListener('pageshow',event => { if (event.persisted) location.reload(); });
 }

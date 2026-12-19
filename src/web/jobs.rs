@@ -15,6 +15,9 @@ use crate::{
     AppState,
 };
 
+const JOB_NOT_FOUND_MESSAGE: &str =
+    "This job is no longer available on the server. Start it again.";
+
 pub(crate) fn create_staged_prepare(
     state: Arc<AppState>,
     staged: StagedImposeForm,
@@ -41,9 +44,7 @@ pub(crate) fn create_staged_prepare(
                 Ok(crate::jobs::JobMutationOutcome::Applied)
             )
         });
-        let _ = worker_state
-            .jobs
-            .update(&worker_job_id, 21, "Upload staged on disk");
+        let _ = worker_state.jobs.update(&worker_job_id, 21, "Uploading");
         let result = if page_workspace {
             super::pages::prepare_staged(
                 worker_state.clone(),
@@ -84,7 +85,7 @@ fn spawn_staged_prepare_monitor(
                 %error,
                 "staged preparation task terminated unexpectedly"
             );
-            if let Err(store_error) = jobs.fail(&job_id, "internal server error") {
+            if let Err(store_error) = jobs.fail(&job_id, crate::error::INTERNAL_ERROR_MESSAGE) {
                 tracing::error!(
                     %job_id,
                     error = %store_error,
@@ -159,7 +160,7 @@ impl FromStr for JobAction {
             "gang-up-prepare" => Ok(Self::GangUpPrepare),
             "gang-up-export" => Ok(Self::GangUpExport),
             "gang-up-export-source" => Ok(Self::GangUpExportSource),
-            _ => Err(AppError::bad_request("unknown job action")),
+            _ => Err(AppError::invalid_request("unknown job action")),
         }
     }
 }
@@ -355,7 +356,7 @@ pub(crate) async fn create(
             );
             if let Err(store_error) = monitor_state
                 .jobs
-                .fail(&monitor_job_id, "internal server error")
+                .fail(&monitor_job_id, crate::error::INTERNAL_ERROR_MESSAGE)
             {
                 tracing::error!(
                     job_id = monitor_job_id,
@@ -379,7 +380,7 @@ pub(crate) async fn cancel(
     Path(id): Path<String>,
 ) -> AppResult<Response> {
     if !state.jobs.cancel(&id)? {
-        return Err(AppError::bad_request("job not found"));
+        return Err(AppError::bad_request(JOB_NOT_FOUND_MESSAGE));
     }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -391,7 +392,7 @@ pub(crate) async fn status(
     let snapshot = state
         .jobs
         .snapshot(&id)?
-        .ok_or_else(|| AppError::bad_request("job not found"))?;
+        .ok_or_else(|| AppError::bad_request(JOB_NOT_FOUND_MESSAGE))?;
 
     let mut lines = vec![
         format!("status={}", snapshot.status()),
@@ -423,17 +424,22 @@ pub(crate) async fn download(
     let snapshot = state
         .jobs
         .snapshot(&id)?
-        .ok_or_else(|| AppError::bad_request("job not found"))?;
+        .ok_or_else(|| AppError::bad_request(JOB_NOT_FOUND_MESSAGE))?;
 
     if snapshot.status() != crate::jobs::JobStatus::Done {
-        return Ok((StatusCode::CONFLICT, "job is not ready").into_response());
+        return Ok((
+            StatusCode::CONFLICT,
+            axum::Extension(crate::error::ClientMessageBody),
+            "This file isn't ready yet. Wait for the job to finish.",
+        )
+            .into_response());
     }
 
     state
         .jobs
         .download(&id)?
         .map(|file| file.into_response())
-        .ok_or_else(|| AppError::bad_request("job result is missing"))
+        .ok_or_else(|| AppError::bad_request(JOB_NOT_FOUND_MESSAGE))
 }
 
 fn line_value(value: &str) -> String {
@@ -476,7 +482,7 @@ mod tests {
 
         let snapshot = jobs.snapshot(&job_id).unwrap().unwrap();
         assert_eq!(snapshot.status(), JobStatus::Error);
-        assert_eq!(snapshot.error(), Some("internal server error"));
+        assert_eq!(snapshot.error(), Some(crate::error::INTERNAL_ERROR_MESSAGE));
         assert!(
             jobs.create_cancellable().is_ok(),
             "job-store admission was released"
@@ -535,7 +541,7 @@ mod tests {
 
         let snapshot = state.jobs.snapshot(&created.id).unwrap().unwrap();
         assert_eq!(snapshot.status(), JobStatus::Error);
-        assert_eq!(snapshot.error(), Some("operation was cancelled"));
+        assert_eq!(snapshot.error(), Some("The job was cancelled."));
         assert_eq!(
             std::fs::read_dir(data_dir.join("source-sessions"))
                 .unwrap()

@@ -5,22 +5,24 @@ use lopdf::{Dictionary, Object, Stream};
 use crate::error::{AppError, AppResult};
 
 const MAX_INTERMEDIATE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
+const PAGE_CONTENT_TOO_LARGE: &str =
+    "A page in this PDF has too much content to process here. Flatten or simplify the PDF, then try again.";
+const UNSUPPORTED_ENCODING: &str =
+    "A page in this PDF uses a format this tool can't process. Export or print it to a new PDF, then try again.";
+const UNDECODABLE_CONTENT: &str =
+    "A page in this PDF could not be read. It may be damaged; export it again and retry.";
 
 pub(crate) fn decode_page_content_stream(stream: &Stream, limit: usize) -> AppResult<Vec<u8>> {
     if stream.dict.get(b"Filter").is_err() {
         if stream.content.len() > limit {
-            return Err(AppError::payload_too_large(
-                "source page content is too large",
-            ));
+            return Err(AppError::payload_too_large(PAGE_CONTENT_TOO_LARGE));
         }
         return Ok(stream.content.clone());
     }
 
-    let filters = stream.filters().map_err(|err| {
-        AppError::bad_request(format!(
-            "source page uses unsupported multi-stream content encoding: {err}"
-        ))
-    })?;
+    let filters = stream
+        .filters()
+        .map_err(|err| AppError::bad_request_cause(UNSUPPORTED_ENCODING, err))?;
     let mut decoded = stream.content.clone();
     for (index, filter) in filters.iter().enumerate() {
         let params = filter_decode_params(stream, index, filters.len())?;
@@ -78,9 +80,9 @@ fn decode_flate(input: &[u8], limit: usize) -> AppResult<Vec<u8>> {
     let read_limit = u64::try_from(limit.saturating_add(1)).unwrap_or(u64::MAX);
     let mut decoder = flate2::read::ZlibDecoder::new(input).take(read_limit);
     let mut decoded = Vec::with_capacity(input.len().min(limit));
-    decoder.read_to_end(&mut decoded).map_err(|err| {
-        AppError::bad_request(format!("source page content could not be decoded: {err}"))
-    })?;
+    decoder
+        .read_to_end(&mut decoded)
+        .map_err(|err| AppError::bad_request_cause(UNDECODABLE_CONTENT, err))?;
     ensure_decoded_limit(decoded, limit)
 }
 
@@ -188,9 +190,7 @@ fn decode_run_length(input: &[u8], limit: usize) -> AppResult<Vec<u8>> {
                     .checked_add(count)
                     .is_none_or(|length| length > limit)
                 {
-                    return Err(AppError::payload_too_large(
-                        "source page content is too large",
-                    ));
+                    return Err(AppError::payload_too_large(PAGE_CONTENT_TOO_LARGE));
                 }
                 output.resize(output.len() + count, byte);
             }
@@ -220,21 +220,17 @@ fn decode_lzw(input: &[u8], params: Option<&Dictionary>, limit: usize) -> AppRes
     stream.set_buffer_size(8 * 1024);
     let result = stream.decode_all(input);
     if writer.exceeded {
-        return Err(AppError::payload_too_large(
-            "source page content is too large",
-        ));
+        return Err(AppError::payload_too_large(PAGE_CONTENT_TOO_LARGE));
     }
-    result.status.map_err(|err| {
-        AppError::bad_request(format!("source page content could not be decoded: {err}"))
-    })?;
+    result
+        .status
+        .map_err(|err| AppError::bad_request_cause(UNDECODABLE_CONTENT, err))?;
     Ok(writer.bytes)
 }
 
 fn ensure_decoded_limit(decoded: Vec<u8>, limit: usize) -> AppResult<Vec<u8>> {
     if decoded.len() > limit {
-        Err(AppError::payload_too_large(
-            "source page content is too large",
-        ))
+        Err(AppError::payload_too_large(PAGE_CONTENT_TOO_LARGE))
     } else {
         Ok(decoded)
     }
@@ -246,16 +242,14 @@ fn append_limited(output: &mut Vec<u8>, bytes: &[u8], limit: usize) -> AppResult
         .checked_add(bytes.len())
         .is_none_or(|length| length > limit)
     {
-        return Err(AppError::payload_too_large(
-            "source page content is too large",
-        ));
+        return Err(AppError::payload_too_large(PAGE_CONTENT_TOO_LARGE));
     }
     output.extend_from_slice(bytes);
     Ok(())
 }
 
 fn unsupported_content_encoding() -> AppError {
-    AppError::bad_request("source page uses unsupported multi-stream content encoding")
+    AppError::bad_request(UNSUPPORTED_ENCODING)
 }
 
 struct LimitedWriter {

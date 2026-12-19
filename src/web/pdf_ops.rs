@@ -22,21 +22,27 @@ pub(crate) async fn inspect(
     multipart: Multipart,
 ) -> AppResult<Json<serde_json::Value>> {
     let form = read_multipart(multipart).await?;
-    let file = require_one_pdf(form, "Choose one readable PDF to inspect.")?;
+    let file = require_one_pdf(form)?;
     let operation_permit = state.admit_operation()?;
     let pdfium = state.pdfium();
     let count = state
         .run_pdfium(operation_permit, move || {
-            let document = crate::documents::load_pdf(&pdfium, file.bytes)?;
+            let name = crate::error::file_label(&file.filename);
+            let document = crate::documents::load_pdf(&pdfium, file.bytes, Some(&file.filename))?;
             let count = crate::documents::page_count(document.pages().len())?;
             if count == 0 {
-                return Err(AppError::bad_request("The PDF contains no pages."));
+                return Err(AppError::bad_request(format!(
+                    "{name} has no pages. Choose a different PDF."
+                )));
             }
             // Opening each page catches unreadable page-tree entries without
             // requiring pages to share a size, orientation, trim, or bleed.
             for index in document.pages().as_range() {
                 document.pages().get(index).map_err(|error| {
-                    AppError::bad_request_cause("The PDF contains an unreadable page.", error)
+                    AppError::bad_request_cause(
+                        format!("{name} has a page that can't be read. It may be damaged; export it again and retry."),
+                        error,
+                    )
                 })?;
             }
             Ok(count)
@@ -55,7 +61,7 @@ pub(crate) async fn yard_sign(
         form.required_field("height")?,
         form.required_field("mode")?,
     )?;
-    let file = require_one_pdf(form, "yard sign requires one PDF")?;
+    let file = require_one_pdf(form)?;
     let filename = output_filename(&file.filename, OutputKind::YardSign);
     let permit = state.admit_operation()?;
     let pdfium = state.pdfium();
@@ -76,10 +82,7 @@ pub(crate) async fn yard_source(
     State(state): State<Arc<AppState>>,
     multipart: Multipart,
 ) -> AppResult<Json<serde_json::Value>> {
-    let file = require_one_pdf(
-        read_multipart(multipart).await?,
-        "yard sign requires one PDF",
-    )?;
+    let file = require_one_pdf(read_multipart(multipart).await?)?;
     let permit = state.admit_operation()?;
     let pdfium = state.pdfium();
     let file = state
@@ -119,7 +122,7 @@ pub(crate) async fn yard_preview(
     let pdfium = state.pdfium();
     let raster = state
         .run_pdfium(permit.clone(), move || {
-            let doc = crate::documents::load_pdf(&pdfium, bytes.into())?;
+            let doc = crate::documents::load_pdf(&pdfium, bytes.into(), None)?;
             crate::documents::raster_preview_page(&doc, 1, 1, false)
         })
         .await?;
@@ -169,12 +172,12 @@ pub(crate) async fn merge_form(
     progress: Option<ProgressCallback>,
 ) -> AppResult<FileDownload> {
     let max_download_bytes = state.max_download_bytes();
-    require_at_least_pdfs(&form.files, 2, "merge requires at least two PDF files")?;
+    require_at_least_pdfs(&form.files, 2, "Add at least two PDFs to combine.")?;
     let source_filename = form
         .files
         .first()
         .map(|file| file.filename.clone())
-        .ok_or_else(|| AppError::bad_request("merge requires at least two PDF files"))?;
+        .ok_or_else(|| AppError::bad_request("Add at least two PDFs to combine."))?;
 
     report(
         &progress,
@@ -214,7 +217,7 @@ pub(crate) async fn split_form(
     let pages = PageSelection::parse(form.required_field("pages")?)?;
     let output_mode = pdf_split::ExtractOutputMode::from_form(&form)?;
     if form.files.len() != 1 {
-        return Err(AppError::bad_request("split requires a PDF input"));
+        return Err(AppError::bad_request("Choose one PDF."));
     }
     let form = super::pages::ordered_form(
         state.clone(),
@@ -223,7 +226,7 @@ pub(crate) async fn split_form(
         progress.clone(),
     )
     .await?;
-    let file = require_one_pdf(form, "split requires a PDF input")?;
+    let file = require_one_pdf(form)?;
     let output_kind = match output_mode {
         pdf_split::ExtractOutputMode::Individual => OutputKind::ExtractedPages,
         pdf_split::ExtractOutputMode::Combined => OutputKind::ExtractedCombinedPdf,

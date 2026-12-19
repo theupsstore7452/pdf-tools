@@ -6,7 +6,10 @@ use std::{
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, MatchedPath, State},
-    http::{header::CACHE_CONTROL, HeaderValue, Method, Request},
+    http::{
+        header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE},
+        HeaderValue, Method, Request, StatusCode,
+    },
     middleware::{self, Next},
     response::Response,
     routing::{get, post},
@@ -19,7 +22,13 @@ use tower_http::{
 use tracing::Level;
 
 use super::megabytes_to_bytes;
-use crate::{error::AppResult, AppError, AppState};
+use crate::{
+    error::{
+        AppResult, ClientMessageBody, INTERNAL_ERROR_MESSAGE, INVALID_REQUEST_MESSAGE,
+        REQUEST_TOO_LARGE_MESSAGE,
+    },
+    AppError, AppState,
+};
 const MAX_LAYOUT_JSON_BYTES: usize = 64 * 1024;
 
 /// Absolute, startup-validated directory containing the CSR frontend bundle.
@@ -209,6 +218,7 @@ pub fn app_with_frontend_dist(
             "/jobs/{id}",
             get(super::jobs::status).delete(super::jobs::cancel),
         )
+        .layer(middleware::from_fn(humanize_unhandled_errors))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(|request: &axum::http::Request<Body>| {
@@ -223,21 +233,88 @@ pub fn app_with_frontend_dist(
         )
         .with_state(state)
         .fallback_service(frontend_assets)
-        .layer(middleware::from_fn(require_frontend_revalidation)))
+        .layer(middleware::from_fn(frontend_cache_headers)))
 }
 
-async fn require_frontend_revalidation(request: Request<Body>, next: Next) -> Response {
-    let is_frontend_entry = matches!(*request.method(), Method::GET | Method::HEAD)
-        && (request.uri().path() == "/" || request.uri().path().ends_with(".html"));
+/// Cache policy for the frontend bundle. The HTML shell must be revalidated so
+/// a reload picks up a new build; files under `/assets/<content hash>/` never
+/// change once published, so browsers may keep them for a year.
+async fn frontend_cache_headers(request: Request<Body>, next: Next) -> Response {
+    let is_read = matches!(*request.method(), Method::GET | Method::HEAD);
+    let path = request.uri().path();
+    let is_frontend_entry = is_read && (path == "/" || path.ends_with(".html"));
+    let is_hashed_asset = is_read && is_content_hashed_asset(path);
     let mut response = next.run(request).await;
 
     if is_frontend_entry {
         response
             .headers_mut()
             .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    } else if is_hashed_asset
+        && (response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED)
+    {
+        response.headers_mut().insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
     }
 
     response
+}
+
+/// Length of the hex content hash `frontend/build.mjs` uses for asset folders.
+const ASSET_HASH_LEN: usize = 16;
+
+/// True for `/assets/<16 lowercase hex>/<file>`, the layout produced by the
+/// frontend build. Anything else under `/assets` keeps default caching.
+fn is_content_hashed_asset(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/assets/") else {
+        return false;
+    };
+    let Some((hash, file)) = rest.split_once('/') else {
+        return false;
+    };
+    hash.len() == ASSET_HASH_LEN
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && !file.is_empty()
+        && !file.ends_with('/')
+}
+
+/// Replaces bodies of error responses that did not come from [`AppError`]
+/// (framework rejections such as malformed JSON, a wrong method, or an
+/// oversized JSON body) with a sentence for the user, logging the original.
+async fn humanize_unhandled_errors(request: Request<Body>, next: Next) -> Response {
+    let response = next.run(request).await;
+    let status = response.status();
+    if !(status.is_client_error() || status.is_server_error())
+        || response.extensions().get::<ClientMessageBody>().is_some()
+    {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let detail = axum::body::to_bytes(body, 4 * 1024)
+        .await
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    let message = if status.is_server_error() {
+        tracing::error!(%status, detail, "request failed outside the application error path");
+        INTERNAL_ERROR_MESSAGE
+    } else {
+        tracing::info!(%status, detail, "request rejected before reaching its handler");
+        if status == StatusCode::PAYLOAD_TOO_LARGE {
+            REQUEST_TOO_LARGE_MESSAGE
+        } else {
+            INVALID_REQUEST_MESSAGE
+        }
+    };
+    parts.headers.remove(CONTENT_LENGTH);
+    parts.headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    Response::from_parts(parts, Body::from(message))
 }
 
 async fn limit_multipart_uploads(
@@ -341,26 +418,121 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn frontend_entry_requires_cache_revalidation() {
+    async fn frontend_shell_revalidates_and_hashed_assets_are_immutable() {
         let router = Router::new()
             .route("/", get(|| async { "frontend" }))
+            .route("/app.html", get(|| async { "frontend" }))
             .route("/health", get(health))
-            .layer(middleware::from_fn(require_frontend_revalidation));
+            .route("/assets/0123456789abcdef/elm.js", get(|| async { "elm" }))
+            .route("/assets/test-build/elm.js", get(|| async { "elm" }))
+            .route("/assets/0123456789ABCDEF/elm.js", get(|| async { "elm" }))
+            .layer(middleware::from_fn(frontend_cache_headers));
+        let cache_control = |url: &'static str| {
+            let router = router.clone();
+            async move {
+                let response = router
+                    .oneshot(Request::get(url).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                (
+                    response.status(),
+                    response
+                        .headers()
+                        .get(CACHE_CONTROL)
+                        .map(|value| value.to_str().unwrap().to_string()),
+                )
+            }
+        };
 
-        let frontend_response = router
-            .clone()
-            .oneshot(Request::get("/").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let health_response = router
-            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-
+        for url in ["/", "/app.html"] {
+            assert_eq!(
+                cache_control(url).await,
+                (StatusCode::OK, Some("no-cache".to_string())),
+                "{url}"
+            );
+        }
         assert_eq!(
-            frontend_response.headers().get(CACHE_CONTROL),
-            Some(&HeaderValue::from_static("no-cache"))
+            cache_control("/assets/0123456789abcdef/elm.js").await,
+            (
+                StatusCode::OK,
+                Some("public, max-age=31536000, immutable".to_string())
+            )
         );
-        assert!(health_response.headers().get(CACHE_CONTROL).is_none());
+        for url in [
+            "/health",
+            "/assets/test-build/elm.js",
+            "/assets/0123456789ABCDEF/elm.js",
+        ] {
+            assert_eq!(cache_control(url).await, (StatusCode::OK, None), "{url}");
+        }
+        assert_eq!(
+            cache_control("/assets/0123456789abcdef/missing.js").await,
+            (StatusCode::NOT_FOUND, None),
+            "missing hashed assets are not cached"
+        );
+    }
+
+    #[test]
+    fn only_build_hash_folders_count_as_content_hashed() {
+        assert!(is_content_hashed_asset("/assets/04179b8310606da9/app.css"));
+        assert!(!is_content_hashed_asset("/assets/04179b8310606da9/"));
+        assert!(!is_content_hashed_asset("/assets/04179b8310606da/app.css"));
+        assert!(!is_content_hashed_asset("/assets/04179b8310606dag/app.css"));
+        assert!(!is_content_hashed_asset("/assets/app.css"));
+        assert!(!is_content_hashed_asset("/app.html"));
+    }
+
+    #[tokio::test]
+    async fn framework_rejections_get_user_facing_bodies() {
+        #[derive(serde::Deserialize)]
+        struct Body2 {
+            _value: u32,
+        }
+        let router = Router::new()
+            .route(
+                "/json",
+                post(|axum::Json(_): axum::Json<Body2>| async { "ok" }),
+            )
+            .route(
+                "/app-error",
+                get(|| async { Err::<(), _>(AppError::bad_request("Choose one PDF.")) }),
+            )
+            .layer(DefaultBodyLimit::max(16))
+            .layer(middleware::from_fn(humanize_unhandled_errors));
+        let send = |request: Request<Body>| {
+            let router = router.clone();
+            async move {
+                let response = router.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8(body.to_vec()).unwrap())
+            }
+        };
+        let json = |body: &'static str| {
+            Request::post("/json")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+
+        let (status, body) = send(json("not json")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, INVALID_REQUEST_MESSAGE);
+        let (status, body) = send(json("{\"_value\": \"x\"}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body, INVALID_REQUEST_MESSAGE);
+        let (status, body) = send(json("{\"_value\": 1, \"padding\": \"xxxxxxxx\"}")).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(body, REQUEST_TOO_LARGE_MESSAGE);
+        let (status, body) = send(Request::get("/json").body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(body, INVALID_REQUEST_MESSAGE);
+        let (status, body) = send(Request::get("/app-error").body(Body::empty()).unwrap()).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::BAD_REQUEST, "Choose one PDF.")
+        );
     }
 }

@@ -47,31 +47,31 @@ pub(crate) fn validate_request(request: &LayoutRequest) -> AppResult<()> {
                 .source_page_count
                 .is_some_and(|n| n != request.source_pages.len()))
     {
-        return Err(AppError::bad_request(
+        return Err(AppError::invalid_request(
             "sourcePages must match a bounded source page count",
         ));
     }
     for page in &request.source_pages {
-        validate_size(page.source_pdf_size, "source page size")?;
+        validate_size(page.source_pdf_size, "artwork page size")?;
         validate_source_trim_box(page.source_trim_box, page.source_pdf_size)?;
     }
     if super::mixed::enabled(request) {
         return super::mixed::validate_request(request);
     }
-    validate_size(request.source_pdf_size, "source PDF size")?;
+    validate_size(request.source_pdf_size, "artwork size")?;
     validate_source_trim_box(request.source_trim_box, request.source_pdf_size)?;
-    validate_size(request.finished_cut_size, "finished cut size")?;
-    validate_size(request.parent_sheet_size, "parent sheet size")?;
+    validate_size(request.finished_cut_size, "finished size")?;
+    validate_size(request.parent_sheet_size, "print sheet size")?;
     validate_source_bleed_override(request)?;
     match (request.sides, request.duplex.as_ref()) {
         (Sides::Single, None) | (Sides::Double, Some(_)) => {}
         (Sides::Single, Some(_)) => {
-            return Err(AppError::bad_request(
+            return Err(AppError::invalid_request(
                 "single-sided layouts cannot include duplex settings",
             ));
         }
         (Sides::Double, None) => {
-            return Err(AppError::bad_request(
+            return Err(AppError::invalid_request(
                 "double-sided layouts require duplex settings",
             ));
         }
@@ -79,13 +79,13 @@ pub(crate) fn validate_request(request: &LayoutRequest) -> AppResult<()> {
     match (request.layout_mode, request.manual) {
         (LayoutMode::Manual, Some(manual)) => validate_manual_layout(manual)?,
         (LayoutMode::Manual, None) => {
-            return Err(AppError::bad_request(
+            return Err(AppError::invalid_request(
                 "manual layouts require custom grid settings",
             ));
         }
         (LayoutMode::Auto | LayoutMode::MaxPieces, None) => {}
         (LayoutMode::Auto | LayoutMode::MaxPieces, Some(_)) => {
-            return Err(AppError::bad_request(
+            return Err(AppError::invalid_request(
                 "custom grid settings require manual layout mode",
             ));
         }
@@ -94,13 +94,13 @@ pub(crate) fn validate_request(request: &LayoutRequest) -> AppResult<()> {
     impressions_requested(request)?;
 
     if !request.gutter.horizontal.is_finite() || !request.gutter.vertical.is_finite() {
-        return Err(AppError::bad_request("gutters must contain finite values"));
+        return Err(AppError::bad_request("Enter the gutters as numbers."));
     }
     if !(0.0..=100.0).contains(&request.gutter.horizontal)
         || !(0.0..=100.0).contains(&request.gutter.vertical)
     {
         return Err(AppError::bad_request(
-            "gutters must be from 0 to 100 inches",
+            "Gutters must be from 0 to 100 inches.",
         ));
     }
     if matches!(request.bleed_option, BleedOption::ScaleToBleed)
@@ -108,7 +108,7 @@ pub(crate) fn validate_request(request: &LayoutRequest) -> AppResult<()> {
             || !(0.001..=1.0).contains(&request.created_bleed_amount))
     {
         return Err(AppError::bad_request(
-            "created bleed amount must be from 0.001 to 1 inch",
+            "Added bleed must be from 0.001 to 1 inch.",
         ));
     }
 
@@ -121,7 +121,7 @@ fn validate_source_bleed_override(request: &LayoutRequest) -> AppResult<()> {
     };
     if !bleed.is_finite() || !(0.001..=1.0).contains(&bleed) {
         return Err(AppError::bad_request(
-            "source bleed override must be from 0.001 to 1 inch per side",
+            "PDF bleed per side must be from 0.001 to 1 inch.",
         ));
     }
     let derived = SizeInches {
@@ -130,12 +130,12 @@ fn validate_source_bleed_override(request: &LayoutRequest) -> AppResult<()> {
     };
     if derived.width < MIN_DIMENSION_INCHES || derived.height < MIN_DIMENSION_INCHES {
         return Err(AppError::bad_request(
-            "source bleed override leaves no valid finished size",
+            "That PDF bleed is larger than the artwork. Enter a smaller PDF bleed.",
         ));
     }
     if !same_size(derived, request.finished_cut_size) {
         return Err(AppError::bad_request(
-            "finished cut size must equal the source PDF size minus twice the source bleed override",
+            "With this PDF bleed, the finished size must be the artwork size minus the bleed on each side. Check the PDF bleed.",
         ));
     }
     Ok(())
@@ -154,7 +154,7 @@ pub(super) fn validate_source_trim_box(trim: Option<PdfBox>, source: SizeInches)
         trim.height,
     ];
     if values.iter().any(|value| !value.is_finite()) {
-        return Err(AppError::bad_request(
+        return Err(AppError::invalid_request(
             "source trim box must contain finite values",
         ));
     }
@@ -167,7 +167,7 @@ pub(super) fn validate_source_trim_box(trim: Option<PdfBox>, source: SizeInches)
         || trim.right > source.width + SIZE_TOLERANCE
         || trim.top > source.height + SIZE_TOLERANCE
     {
-        return Err(AppError::bad_request(
+        return Err(AppError::invalid_request(
             "source trim box must be a positive rectangle within the source PDF",
         ));
     }
@@ -177,17 +177,17 @@ pub(super) fn validate_source_trim_box(trim: Option<PdfBox>, source: SizeInches)
 pub(super) fn validate_size(size: SizeInches, label: &str) -> AppResult<()> {
     if !size.width.is_finite() || !size.height.is_finite() {
         return Err(AppError::bad_request(format!(
-            "{label} must contain finite dimensions"
+            "Enter the {label} width and height as numbers."
         )));
     }
     if size.width < MIN_DIMENSION_INCHES || size.height < MIN_DIMENSION_INCHES {
         return Err(AppError::bad_request(format!(
-            "{label} must be at least {MIN_DIMENSION_INCHES} inches in each direction"
+            "The {label} must be at least {MIN_DIMENSION_INCHES} inches wide and tall."
         )));
     }
     if size.width > MAX_DIMENSION_INCHES || size.height > MAX_DIMENSION_INCHES {
         return Err(AppError::bad_request(format!(
-            "{label} cannot exceed {MAX_DIMENSION_INCHES} inches in either direction"
+            "The {label} can't be more than {MAX_DIMENSION_INCHES} inches wide or tall."
         )));
     }
     Ok(())
@@ -199,14 +199,14 @@ pub(crate) fn impressions_requested(request: &LayoutRequest) -> AppResult<usize>
             Some(quantities) => {
                 let expected = source_impression_count(request)?;
                 if quantities.len() != expected {
-                    return Err(AppError::bad_request(format!(
+                    return Err(AppError::invalid_request(format!(
                         "repeat quantities must contain one value for each of the {expected} source impressions"
                     )));
                 }
                 quantities.iter().try_fold(0usize, |total, quantity| {
-                    total
-                        .checked_add(*quantity)
-                        .ok_or_else(|| AppError::bad_request("repeat quantity total is too large"))
+                    total.checked_add(*quantity).ok_or_else(|| {
+                        AppError::bad_request("The total copies are too high. Lower the copies.")
+                    })
                 })?
             }
             None => request.quantity_requested,
@@ -215,14 +215,12 @@ pub(crate) fn impressions_requested(request: &LayoutRequest) -> AppResult<usize>
     };
 
     if impressions == 0 {
-        return Err(AppError::bad_request(
-            "imposition quantity must be at least 1",
-        ));
+        return Err(AppError::bad_request("Enter at least 1 copy."));
     }
 
     if impressions > MAX_IMPRESSIONS {
         return Err(AppError::bad_request(format!(
-            "imposition is limited to {MAX_IMPRESSIONS} requested pieces"
+            "Copies are limited to {MAX_IMPRESSIONS} requested pieces in total. Lower the copies."
         )));
     }
 
@@ -232,16 +230,16 @@ pub(crate) fn impressions_requested(request: &LayoutRequest) -> AppResult<usize>
 fn source_impression_count(request: &LayoutRequest) -> AppResult<usize> {
     let page_count = request
         .source_page_count
-        .ok_or_else(|| AppError::bad_request("imposition requires source page count"))?;
+        .ok_or_else(|| AppError::invalid_request("imposition requires source page count"))?;
     if page_count == 0 {
         return Err(AppError::bad_request(
-            "imposition requires at least one source page",
+            "This artwork has no pages. Add a different file.",
         ));
     }
     if matches!(request.sides, Sides::Double) {
         if page_count < 2 || page_count % 2 != 0 {
             return Err(AppError::bad_request(
-                "double-sided imposition requires an even source page count",
+                "Double-sided printing needs an even number of artwork pages: one front and one back per pair.",
             ));
         }
         Ok(page_count / 2)
@@ -282,7 +280,7 @@ fn auto_layout(request: ValidatedLayoutRequest) -> AppResult<LayoutResult> {
 
     let result = best.ok_or_else(|| {
         AppError::bad_request(
-            "finished cut size and selected bleed do not fit the parent sheet without clipping",
+            "The finished size with bleed doesn't fit on the print sheet. Choose a larger sheet or a smaller finished size.",
         )
     })?;
     validate_output_page_sides(&result)?;
@@ -295,7 +293,7 @@ fn bounded_auto_grids(rows: usize, columns: usize) -> AppResult<Vec<(usize, usiz
     }
     let _grid_capacity = rows
         .checked_mul(columns)
-        .ok_or_else(|| AppError::bad_request("layout grid is too large to calculate safely"))?;
+        .ok_or_else(|| AppError::bad_request("Too many pieces fit on this sheet to lay out. Choose a larger finished size or a smaller sheet."))?;
     let mut grids = Vec::new();
     for candidate_rows in 1..=rows.min(MAX_LAYOUT_PLACEMENTS) {
         let max_columns = columns.min(MAX_LAYOUT_PLACEMENTS / candidate_rows);
@@ -310,7 +308,7 @@ fn manual_layout(request: ValidatedLayoutRequest) -> AppResult<LayoutResult> {
     let manual = request
         .0
         .manual
-        .ok_or_else(|| AppError::bad_request("custom n-up grid settings are required"))?;
+        .ok_or_else(|| AppError::invalid_request("custom n-up grid settings are required"))?;
     validate_manual_layout(manual)?;
 
     let rotation = requested_rotation(
@@ -321,7 +319,7 @@ fn manual_layout(request: ValidatedLayoutRequest) -> AppResult<LayoutResult> {
     let result =
         candidate_for(&request, rotation, Some((manual.rows, manual.columns))).map_err(|_| {
             AppError::bad_request(
-                "custom n-up grid does not fit the selected parent sheet with the current gutters",
+                "These rows and columns don't fit on the print sheet with the current gutters and margins. Use fewer rows or columns, or smaller gutters.",
             )
         })?;
     validate_output_page_sides(&result)?;
@@ -331,12 +329,12 @@ fn manual_layout(request: ValidatedLayoutRequest) -> AppResult<LayoutResult> {
 pub(crate) fn validate_manual_layout(manual: ManualLayout) -> AppResult<()> {
     if manual.rows == 0 || manual.columns == 0 {
         return Err(AppError::bad_request(
-            "custom n-up grid rows and columns must be greater than zero",
+            "Rows and columns must be at least 1.",
         ));
     }
     if manual.rows > MAX_GRID_AXIS || manual.columns > MAX_GRID_AXIS {
         return Err(AppError::bad_request(format!(
-            "custom n-up grid rows and columns cannot exceed {MAX_GRID_AXIS}"
+            "Rows and columns can't be more than {MAX_GRID_AXIS}."
         )));
     }
     if manual
@@ -345,25 +343,21 @@ pub(crate) fn validate_manual_layout(manual: ManualLayout) -> AppResult<()> {
         .is_none_or(|placements| placements > MAX_LAYOUT_PLACEMENTS)
     {
         return Err(AppError::bad_request(format!(
-            "custom n-up grid cannot exceed {MAX_LAYOUT_PLACEMENTS} placements"
+            "Rows times columns can't be more than {MAX_LAYOUT_PLACEMENTS} pieces per sheet."
         )));
     }
     if manual.rotation_degrees != 0 && manual.rotation_degrees != 90 {
-        return Err(AppError::bad_request(
+        return Err(AppError::invalid_request(
             "custom n-up rotation must be 0 or 90",
         ));
     }
     if let Some(margins) = manual.margins {
         let values = [margins.top, margins.right, margins.bottom, margins.left];
         if values.iter().any(|value| !value.is_finite()) {
-            return Err(AppError::bad_request(
-                "custom n-up margins must contain finite values",
-            ));
+            return Err(AppError::bad_request("Enter the margins as numbers."));
         }
         if values.iter().any(|value| *value < 0.0) {
-            return Err(AppError::bad_request(
-                "custom n-up margins cannot be negative",
-            ));
+            return Err(AppError::bad_request("Margins can't be negative."));
         }
     }
     Ok(())
@@ -373,10 +367,10 @@ fn validate_output_page_sides(layout: &LayoutResult) -> AppResult<()> {
     let output_page_sides = layout
         .sheets_required
         .checked_mul(if layout.duplex.is_some() { 2 } else { 1 })
-        .ok_or_else(|| AppError::bad_request("layout output page count is too large"))?;
+        .ok_or_else(|| AppError::bad_request("This layout would make too many sheets. Lower the copies or fit more pieces per sheet."))?;
     if output_page_sides > MAX_OUTPUT_PAGE_SIDES {
         return Err(AppError::bad_request(format!(
-            "layout would create {output_page_sides} sheet sides; the limit is {MAX_OUTPUT_PAGE_SIDES}"
+            "This layout would make {output_page_sides} sheet sides; the limit is {MAX_OUTPUT_PAGE_SIDES}. Lower the copies or fit more pieces per sheet."
         )));
     }
     Ok(())
@@ -499,7 +493,9 @@ fn candidate_for(
     });
 
     if rows == 0 || columns == 0 {
-        return Err(AppError::bad_request("layout has no pieces"));
+        return Err(AppError::bad_request(
+            "No pieces fit on this sheet. Choose a larger sheet or a smaller finished size.",
+        ));
     }
 
     let grid_width = grid_extent(columns, cut.width, request.gutter.horizontal);
@@ -507,7 +503,7 @@ fn candidate_for(
     if grid_width > request.parent_sheet_size.width + SIZE_TOLERANCE
         || grid_height > request.parent_sheet_size.height + SIZE_TOLERANCE
     {
-        return Err(AppError::bad_request("layout does not fit parent sheet"));
+        return Err(AppError::bad_request("This layout doesn't fit on the print sheet. Choose a larger sheet or a smaller finished size."));
     }
 
     let margins = if matches!(request.layout_mode, LayoutMode::Manual) {
@@ -538,7 +534,7 @@ fn candidate_for(
             > SIZE_TOLERANCE
     {
         return Err(AppError::bad_request(
-            "layout margins do not fit parent sheet",
+            "The margins don't leave room on the print sheet. Use smaller margins.",
         ));
     }
 
@@ -547,14 +543,14 @@ fn candidate_for(
         .filter(|pieces| *pieces <= MAX_LAYOUT_PLACEMENTS)
         .ok_or_else(|| {
             AppError::bad_request(format!(
-                "layout grid exceeds the {MAX_LAYOUT_PLACEMENTS}-placement safety limit"
+                "More than {MAX_LAYOUT_PLACEMENTS} pieces would fit on this sheet. Choose a larger finished size or a smaller sheet."
             ))
         })?;
     let impressions_requested = impressions_requested(request)?;
     let sheets_required = impressions_requested.div_ceil(pieces_per_sheet);
     let available_positions = sheets_required
         .checked_mul(pieces_per_sheet)
-        .ok_or_else(|| AppError::bad_request("layout piece count is too large"))?;
+        .ok_or_else(|| AppError::bad_request("Too many pieces fit on this sheet to lay out. Choose a larger finished size or a smaller sheet."))?;
     let exact_quantities = matches!(request.imposition_mode, ImpositionMode::Unique)
         || request.impression_quantities.is_some();
     let total_pieces_produced = if exact_quantities {
@@ -1377,7 +1373,7 @@ mod tests {
 
         assert_eq!(
             generate_layout(input).unwrap_err().to_string(),
-            "double-sided imposition requires an even source page count"
+            "Double-sided printing needs an even number of artwork pages: one front and one back per pair."
         );
     }
 
@@ -1486,7 +1482,7 @@ mod tests {
 
         assert!(error
             .to_string()
-            .contains("finished cut size must equal the source PDF size"));
+            .contains("finished size must be the artwork size minus the bleed"));
     }
 
     #[test]
@@ -1625,7 +1621,7 @@ mod tests {
         assert!(generate_layout(input)
             .unwrap_err()
             .to_string()
-            .contains("finite"));
+            .contains("as numbers"));
 
         let mut input = request(size(3.5, 2.0), size(12.0, 18.0), 1);
         input.layout_mode = LayoutMode::Manual;
@@ -1641,7 +1637,7 @@ mod tests {
         assert!(generate_layout(input)
             .unwrap_err()
             .to_string()
-            .contains("finite"));
+            .contains("as numbers"));
     }
 
     #[test]
@@ -1684,7 +1680,7 @@ mod tests {
         let validated = ValidatedLayoutRequest::try_from(input).unwrap();
         let error = candidate_for(&validated, 0, Some((1, 1))).unwrap_err();
         assert!(
-            error.to_string().contains("margins do not fit"),
+            error.to_string().contains("margins don't leave room"),
             "unexpected error: {error}"
         );
     }
@@ -1702,7 +1698,7 @@ mod tests {
 
         assert_eq!(
             generate_layout(input).unwrap_err().to_string(),
-            "custom n-up grid cannot exceed 512 placements"
+            "Rows times columns can't be more than 512 pieces per sheet."
         );
     }
 

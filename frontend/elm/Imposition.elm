@@ -1,4 +1,4 @@
-module Imposition exposing (applyPreset, artworkRotation, backMirrorsX, bindSource, detectedFinishedSize, fitToSheet, initial, pageNumber, pagesForSheet, printerFlip, quantities, setMode, setSides, sideRotation, summary)
+module Imposition exposing (applyPreset, artworkRotation, backMirrorsX, bindSource, detectedFinishedSize, dimensions, fitToSheet, inches, initial, pageNumber, pagesForSheet, printerFlip, quantities, setMode, setSides, sideRotation, summary)
 
 import Api.Generated as A
 
@@ -328,11 +328,25 @@ fitToSheet r =
         amount =
             min 1 (scale rotation)
 
+        -- Thousandths of an inch, rounded down so the result still fits. The
+        -- small allowance keeps 1.4249999… (binary rounding of 1.425) at 1.425.
         down value =
-            toFloat (floor (value * amount * 1000000)) / 1000000
+            toFloat (floor (value * amount * 1000 + 1.0e-6)) / 1000
     in
     if amount > 0 && amount < 0.999999 && down cut.width >= 0.01 && down cut.height >= 0.01 then
         { r | finishedCutSize = { width = down cut.width, height = down cut.height } }
 
     else
         r
+
+
+{-| Inches for people to read: at most three decimals, no binary noise.
+-}
+inches : Float -> String
+inches value =
+    String.fromFloat (toFloat (round (value * 1000)) / 1000)
+
+
+dimensions : A.SizeInches -> String
+dimensions size =
+    inches size.width ++ " × " ++ inches size.height ++ " in"

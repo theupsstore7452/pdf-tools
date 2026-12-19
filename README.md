@@ -79,7 +79,8 @@ how artwork fits the finished size.
   Fill and Stretch cover the bleed frame; Fit can retain white borders. No mode
   invents missing edge content.
 - **Finished orientation** changes the product between Portrait and Landscape.
-  Right-click an artwork item on the sheet to rotate that page independently.
+  Right-click an artwork item on the sheet, or select it and choose **Rotate page N**,
+  to rotate that page independently.
 
 Use **Presets** to save an impose setup you expect to use again. The
 starter **5x7 on 12x18** preset is available without being applied automatically.
@@ -102,7 +103,7 @@ For **Double-sided** printing, choose the printer's **Duplex flip edge** in
 Sheet. Back positions and artwork direction account for the sheet orientation
 and any layout quarter-turn, keeping paired pieces' tops together after cutting.
 The preview names the required printer flip edge, the sheet side, and its PDF
-page. **Check finished front & back** shows the selected cut piece's two sides;
+page. **Check finished front & back** (collapsed until opened) shows the selected cut piece's two sides;
 select another impression to check its pair. Independent artwork rotations and
 crop positions remain visible in that proof. Print at actual size (100%) and
 confirm one test sheet before the full run. The advanced **Rotate back side
@@ -121,10 +122,11 @@ including while its rotation menu is open. The outline stays the same thickness
 as the canvas resizes.
 
 Right-click a piece on the sheet to rotate its artwork clockwise, counterclockwise,
-or 180°, or reset its rotation. The menu applies to all copies of that artwork
+or 180°, or reset its rotation. On touch screens, tap a piece, then **Rotate page N**
+in the corner of the sheet preview opens the same menu. The menu applies to all copies of that artwork
 page. Rotation happens before Fit/Fill/Stretch, so portrait and landscape sources
-can fill the same finished size without changing other pages. Keyboard users can
-focus a piece and press Enter or Shift+F10. Previously saved bulk rotations,
+can fill the same finished size without changing other pages. The sheet's pieces are one tab stop:
+arrow keys, Home and End move between them, and Enter or Shift+F10 opens the menu. Previously saved bulk rotations,
 fitting overrides, finished-size overrides, and crop positions remain supported
 when restoring job settings.
 

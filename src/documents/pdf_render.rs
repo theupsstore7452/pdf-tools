@@ -80,25 +80,25 @@ fn raster_previews(
     let started = std::time::Instant::now();
     let deadline = started + PREVIEW_RENDER_DEADLINE;
     if page_numbers.is_empty() {
-        return Err(AppError::bad_request(
+        return Err(AppError::invalid_request(
             "preview batch requires at least one page",
         ));
     }
     if page_numbers.len() > MAX_PREVIEW_BATCH_PAGES {
-        return Err(AppError::bad_request(format!(
+        return Err(AppError::invalid_request(format!(
             "preview batches are limited to {MAX_PREVIEW_BATCH_PAGES} pages"
         )));
     }
     let mut unique_pages = HashSet::with_capacity(page_numbers.len());
     for page_number in &page_numbers {
         if !unique_pages.insert(*page_number) {
-            return Err(AppError::bad_request(format!(
+            return Err(AppError::invalid_request(format!(
                 "preview page {page_number} was requested more than once"
             )));
         }
     }
 
-    let document = pdf_io::load_pdf_path(pdfium, path)?;
+    let document = pdf_io::load_pdf_path(pdfium, path, None)?;
     let page_count = pdf_io::page_count(document.pages().len())?;
     let mut rasters = Vec::with_capacity(page_numbers.len());
     for page_number in page_numbers {
@@ -124,7 +124,8 @@ fn raster_previews(
 fn ensure_preview_deadline(deadline: std::time::Instant) -> AppResult<()> {
     if std::time::Instant::now() >= deadline {
         return Err(AppError::RequestTimeout(
-            "preview rendering exceeded its page-boundary deadline".to_string(),
+            "The preview took too long to draw. Try again, or close other PDF Tools tabs."
+                .to_string(),
         ));
     }
     Ok(())
@@ -137,20 +138,18 @@ pub(crate) fn raster_preview_page(
     thumbnail: bool,
 ) -> AppResult<PreviewRaster> {
     if page_number == 0 || page_number > page_count {
-        return Err(AppError::bad_request(format!(
+        return Err(AppError::invalid_request(format!(
             "preview page {page_number} is out of range"
         )));
     }
     let page = document
         .pages()
         .get(pdf_io::page_index(page_number)?)
-        .map_err(|error| {
-            AppError::bad_request(format!("could not read page {page_number}: {error}"))
-        })?;
+        .map_err(|error| unreadable_page(page_number, error))?;
     let width = f64::from(page.width().value);
     let height = f64::from(page.height().value);
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-        return Err(AppError::bad_request("PDF page has invalid dimensions"));
+        return Err(AppError::bad_request(INVALID_PAGE_SIZE));
     }
     let scale = (f64::from(if thumbnail { 240 } else { PREVIEW_MAX_WIDTH }) / width)
         .min(f64::from(if thumbnail { 320 } else { PREVIEW_MAX_HEIGHT }) / height)
@@ -195,7 +194,11 @@ pub(crate) fn encode_preview_batch(rasters: Vec<PreviewRaster>) -> AppResult<Vec
         capacity
             .checked_add(8)
             .and_then(|value| value.checked_add(bytes.len()))
-            .ok_or_else(|| AppError::payload_too_large("preview batch is too large"))
+            .ok_or_else(|| {
+                AppError::payload_too_large(
+                    "The preview is too large to show. Try again with fewer pages.",
+                )
+            })
     })?;
     let mut payload = Vec::with_capacity(payload_capacity);
     payload.extend_from_slice(PREVIEW_BATCH_MAGIC);
@@ -296,15 +299,15 @@ pub(crate) fn render_pdf_files(
     let mut total_page_count = 0usize;
 
     for file in files {
-        let document = pdf_io::load_pdf(pdfium, file.bytes)?;
+        let document = pdf_io::load_pdf(pdfium, file.bytes, Some(&file.filename))?;
         let page_count = pdf_io::page_count(document.pages().len())?;
-        total_page_count = total_page_count
-            .checked_add(page_count)
-            .ok_or_else(|| AppError::payload_too_large("source PDFs contain too many pages"))?;
+        total_page_count = total_page_count.checked_add(page_count).ok_or_else(|| {
+            AppError::payload_too_large(crate::documents::too_many_source_pages())
+        })?;
         if total_page_count > MAX_SOURCE_PDF_PAGES {
-            return Err(AppError::payload_too_large(format!(
-                "source PDFs are limited to {MAX_SOURCE_PDF_PAGES} total pages"
-            )));
+            return Err(AppError::payload_too_large(
+                crate::documents::too_many_source_pages(),
+            ));
         }
         prepared_files.push(PreparedPdf {
             document,
@@ -322,7 +325,7 @@ pub(crate) fn render_pdf_files(
         let remaining_pages = max_pages.saturating_sub(rendered.len());
         if remaining_pages == 0 {
             return Err(AppError::bad_request(format!(
-                "requested more than {max_pages} pages"
+                "Choose {max_pages} pages or fewer at a time."
             )));
         }
 
@@ -364,9 +367,7 @@ pub(crate) fn render_pdf_files(
         for mut image in images {
             rendered_bytes = rendered_bytes
                 .checked_add(image.bytes.len())
-                .ok_or_else(|| {
-                    AppError::payload_too_large("rendered images exceed the download size limit")
-                })?;
+                .ok_or_else(|| AppError::payload_too_large(IMAGES_TOO_LARGE))?;
             let output_index = rendered.len() + 1;
             image.zip_path = format!("page-{output_index:04}.{}", format.extension());
             rendered.push(image);
@@ -395,9 +396,7 @@ fn validate_render_pages(
                 .document
                 .pages()
                 .get(pdf_io::page_index(page_number)?)
-                .map_err(|err| {
-                    AppError::bad_request(format!("could not read page {page_number}: {err}"))
-                })?;
+                .map_err(|err| unreadable_page(page_number, err))?;
             let pixels = rendered_pixel_count(
                 f64::from(page.width().value),
                 f64::from(page.height().value),
@@ -405,7 +404,7 @@ fn validate_render_pages(
             )?;
             if pixels > MAX_SINGLE_RENDER_PIXELS {
                 return Err(AppError::payload_too_large(format!(
-                    "The upload succeeded, but page {page_number} is too large to render at {dpi} DPI ({pixels} pixels). Choose a lower quality."
+                    "Page {page_number} is too large to convert at {dpi} DPI. Choose a lower resolution."
                 )));
             }
         }
@@ -420,13 +419,13 @@ fn rendered_pixel_count(width_points: f64, height_points: f64, dpi: u16) -> AppR
         || width_points <= 0.0
         || height_points <= 0.0
     {
-        return Err(AppError::bad_request("PDF page has invalid dimensions"));
+        return Err(AppError::bad_request(INVALID_PAGE_SIZE));
     }
     let width = (width_points * f64::from(dpi) / PT_PER_IN).ceil();
     let height = (height_points * f64::from(dpi) / PT_PER_IN).ceil();
     if width > u32::MAX as f64 || height > u32::MAX as f64 {
         return Err(AppError::payload_too_large(
-            "PDF page dimensions are too large to render",
+            "A page is too large to convert at this resolution. Choose a lower resolution.",
         ));
     }
     Ok((width as u64) * (height as u64))
@@ -448,7 +447,7 @@ fn render_pdf_pages(job: RenderPageJob<'_>) -> AppResult<Vec<RenderedImage>> {
 
     if selected_pages.len() > max_pages {
         return Err(AppError::bad_request(format!(
-            "requested {} pages; limit is {max_pages}",
+            "{} pages are selected; choose {max_pages} or fewer at a time.",
             selected_pages.len()
         )));
     }
@@ -474,9 +473,7 @@ fn render_pdf_pages(job: RenderPageJob<'_>) -> AppResult<Vec<RenderedImage>> {
         let page = document
             .pages()
             .get(pdf_io::page_index(page_number)?)
-            .map_err(|err| {
-                AppError::bad_request(format!("could not read page {page_number}: {err}"))
-            })?;
+            .map_err(|err| unreadable_page(page_number, err))?;
         let page_bytes = rendered_pixel_count(
             f64::from(page.width().value),
             f64::from(page.height().value),
@@ -583,15 +580,12 @@ fn append_encoded_pages(
     file_position: (usize, usize),
 ) -> AppResult<()> {
     for image in encoded {
-        *output_bytes = output_bytes.checked_add(image.bytes.len()).ok_or_else(|| {
-            AppError::payload_too_large("rendered images exceed the download size limit")
-        })?;
-        let total_output_bytes =
-            prior_output_bytes
-                .checked_add(*output_bytes)
-                .ok_or_else(|| {
-                    AppError::payload_too_large("rendered images exceed the download size limit")
-                })?;
+        *output_bytes = output_bytes
+            .checked_add(image.bytes.len())
+            .ok_or_else(|| AppError::payload_too_large(IMAGES_TOO_LARGE))?;
+        let total_output_bytes = prior_output_bytes
+            .checked_add(*output_bytes)
+            .ok_or_else(|| AppError::payload_too_large(IMAGES_TOO_LARGE))?;
         validate_download_size(total_output_bytes, max_download_bytes)?;
         rendered.push(image);
         report(
@@ -621,11 +615,11 @@ fn resolve_render_pages(
     page_count: usize,
     max_pages: usize,
 ) -> AppResult<Vec<usize>> {
-    let pages = pdf_io::resolve_pages(selection, page_count, "PDF has no pages to render")?;
+    let pages = pdf_io::resolve_pages(selection, page_count, "This PDF has no pages to convert.")?;
 
     if pages.len() > max_pages {
         return Err(AppError::bad_request(format!(
-            "requested {} pages; limit is {max_pages}",
+            "{} pages are selected; choose {max_pages} or fewer at a time.",
             pages.len()
         )));
     }
@@ -671,6 +665,22 @@ fn encode_rendered_image(
     Ok(bytes)
 }
 
+const INVALID_PAGE_SIZE: &str =
+    "A page in this PDF has no usable size. Export the PDF again and retry.";
+const IMAGES_TOO_LARGE: &str =
+    "The images would be too large to download. Choose fewer pages or a lower resolution.";
+
+/// Sentence for a page PDFium cannot open; the PDFium detail is the cause.
+fn unreadable_page(
+    page_number: usize,
+    error: impl std::error::Error + Send + Sync + 'static,
+) -> AppError {
+    AppError::bad_request_cause(
+        format!("Page {page_number} could not be read. The PDF may be damaged; export it again and retry."),
+        error,
+    )
+}
+
 fn parse_optional_bounded<T>(
     value: Option<&str>,
     default: T,
@@ -686,10 +696,10 @@ where
     };
     let parsed = value
         .parse::<T>()
-        .map_err(|_| AppError::bad_request(format!("{field} must be a number")))?;
+        .map_err(|_| AppError::invalid_request(format!("{field} must be a number")))?;
 
     if parsed < min || parsed > max {
-        return Err(AppError::bad_request(format!(
+        return Err(AppError::invalid_request(format!(
             "{field} must be between {min} and {max}"
         )));
     }
@@ -700,9 +710,9 @@ where
 pub(crate) fn zip_images(images: Vec<RenderedImage>) -> AppResult<Vec<u8>> {
     let estimated_size = estimated_zip_capacity(images.iter().map(|image| image.bytes.len()))?;
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(estimated_size).map_err(|_| {
-        AppError::payload_too_large("rendered images are too large to package as a ZIP archive")
-    })?;
+    bytes
+        .try_reserve_exact(estimated_size)
+        .map_err(|_| AppError::payload_too_large(IMAGES_TOO_LARGE))?;
     let mut cursor = Cursor::new(bytes);
     let mut zip = ZipWriter::new(&mut cursor);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
@@ -719,11 +729,7 @@ fn estimated_zip_capacity(image_sizes: impl IntoIterator<Item = usize>) -> AppRe
     image_sizes.into_iter().try_fold(0usize, |total, size| {
         size.checked_add(128)
             .and_then(|entry_size| total.checked_add(entry_size))
-            .ok_or_else(|| {
-                AppError::payload_too_large(
-                    "rendered images are too large to package as a ZIP archive",
-                )
-            })
+            .ok_or_else(|| AppError::payload_too_large(IMAGES_TOO_LARGE))
     })
 }
 
@@ -782,7 +788,7 @@ mod tests {
     }
 
     fn sample_pdf_document(pdfium: &Pdfium, page_count: usize) -> PdfDocument<'_> {
-        pdf_io::load_pdf(pdfium, sample_pdf_bytes(pdfium, page_count).into()).unwrap()
+        pdf_io::load_pdf(pdfium, sample_pdf_bytes(pdfium, page_count).into(), None).unwrap()
     }
 
     #[test]
@@ -890,7 +896,7 @@ mod tests {
 
         let error = validate_render_pages(&files, &[1], 600).unwrap_err();
         assert!(matches!(error, AppError::PayloadTooLarge(_)));
-        assert!(error.to_string().contains("page 1 is too large"));
+        assert!(error.to_string().contains("Page 1 is too large"));
     }
 
     #[test]
@@ -917,7 +923,7 @@ mod tests {
         assert!(matches!(error, AppError::PayloadTooLarge(_)));
         assert_eq!(
             error.to_string(),
-            "generated download exceeds the configured 1-byte limit"
+            "The finished file would be larger than this server allows (1 byte). Choose fewer pages or files."
         );
     }
 
@@ -1139,14 +1145,20 @@ mod tests {
         let error =
             resolve_render_pages(PageSelection::Pages((1..=101).collect()), 198, 100).unwrap_err();
 
-        assert_eq!(error.to_string(), "requested 101 pages; limit is 100");
+        assert_eq!(
+            error.to_string(),
+            "101 pages are selected; choose 100 or fewer at a time."
+        );
     }
 
     #[test]
     fn all_pages_selection_reports_total_request_limit() {
         let error = resolve_render_pages(PageSelection::All, 120, 100).unwrap_err();
 
-        assert_eq!(error.to_string(), "requested 120 pages; limit is 100");
+        assert_eq!(
+            error.to_string(),
+            "120 pages are selected; choose 100 or fewer at a time."
+        );
     }
 
     #[test]
@@ -1221,7 +1233,10 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_eq!(error.to_string(), "requested 101 pages; limit is 100");
+        assert_eq!(
+            error.to_string(),
+            "101 pages are selected; choose 100 or fewer at a time."
+        );
     }
 
     #[test]
@@ -1250,7 +1265,10 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_eq!(error.to_string(), "requested 120 pages; limit is 100");
+        assert_eq!(
+            error.to_string(),
+            "120 pages are selected; choose 100 or fewer at a time."
+        );
     }
 
     #[test]

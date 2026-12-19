@@ -36,9 +36,9 @@ pub(crate) async fn convert_form(
 ) -> AppResult<FileDownload> {
     let target = ConvertTarget::parse(form.required_field("target")?)?;
     if matches!(target, ConvertTarget::Pdf) {
-        require_images(&form.files, "target=pdf requires PNG or JPEG input")?;
+        require_images(&form.files)?;
     } else {
-        require_pdfs(&form.files, "target=png/jpeg requires PDF input")?;
+        require_pdfs(&form.files)?;
     }
     let form = super::pages::ordered_form(
         state.clone(),
@@ -66,7 +66,7 @@ async fn images_to_pdf(
 ) -> AppResult<FileDownload> {
     let max_download_bytes = state.max_download_bytes();
     require_files(&form.files)?;
-    require_images(&form.files, "target=pdf requires PNG or JPEG input")?;
+    require_images(&form.files)?;
     report(
         &progress,
         30,
@@ -77,7 +77,7 @@ async fn images_to_pdf(
         .files
         .first()
         .map(|file| file.filename.clone())
-        .ok_or_else(|| AppError::bad_request("expected at least one image"))?;
+        .ok_or_else(|| AppError::bad_request("Add at least one image first."))?;
 
     let image_progress = progress.clone();
     let files = form.files;
@@ -108,14 +108,14 @@ async fn pdfs_to_images(
     progress: Option<ProgressCallback>,
 ) -> AppResult<FileDownload> {
     require_files(&form.files)?;
-    require_pdfs(&form.files, "target=png/jpeg requires PDF input")?;
+    require_pdfs(&form.files)?;
     let pages = PageSelection::parse(form.field("pages").unwrap_or("1"))?;
     let options = pdf_render::RasterOptions::from_form(&form)?;
     let source_filename = form
         .files
         .first()
         .map(|file| file.filename.clone())
-        .ok_or_else(|| AppError::bad_request("expected at least one PDF"))?;
+        .ok_or_else(|| AppError::bad_request("Add at least one PDF first."))?;
 
     report(&progress, 25, "Reading PDF")?;
     let is_single_file = form.files.len() == 1;
@@ -186,7 +186,9 @@ impl ConvertTarget {
             "pdf" => Ok(Self::Pdf),
             "png" => Ok(Self::Png),
             "jpeg" => Ok(Self::Jpeg),
-            _ => Err(AppError::bad_request("target must be pdf, png, or jpeg")),
+            _ => Err(AppError::invalid_request(
+                "target must be pdf, png, or jpeg",
+            )),
         }
     }
 }

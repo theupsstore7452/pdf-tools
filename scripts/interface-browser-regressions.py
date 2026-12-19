@@ -98,7 +98,7 @@ with sync_playwright() as playwright:
         out = root / engine
         out.mkdir(exist_ok=True)
         page.goto(args.url)
-        expect(page.locator('.home-tool-choice')).to_have_count(5)
+        expect(page.locator('.home-tool-choice')).to_have_count(6)
         for width, height in [(320, 740), (390, 844), (768, 1024), (1440, 1000)]:
             page.set_viewport_size({'width': width, 'height': height})
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')

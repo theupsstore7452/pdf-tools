@@ -4,7 +4,7 @@ import Api.Generated as A
 import Da.Dropdown as Dropdown
 import Dict
 import Expect
-import Http
+import Failure exposing (Failure(..))
 import Imposition as I
 import Job
 import Json.Decode as D
@@ -42,6 +42,33 @@ source =
     RustWire.cases |> List.filter (\( name, _ ) -> name == "PreparedSourceResponse") |> List.head |> Maybe.andThen (Tuple.second >> D.decodeString A.preparedSourceResponseDecoder >> Result.toMaybe)
 
 
+{-| 72 × 48 in artwork: larger than every sheet.
+-}
+oversized : Maybe A.PreparedSourceResponse
+oversized =
+    source
+        |> Maybe.map
+            (\prepared ->
+                let
+                    analysis =
+                        prepared.analysis
+                in
+                { prepared | analysis = { analysis | sourcePdfSize = { width = 72, height = 48 }, trimBox = Nothing, suggestedFinishedCutSize = Nothing } }
+            )
+
+
+{-| Run the debounced layout that the last edit scheduled.
+-}
+laidOut : Model -> Model
+laidOut m =
+    step (LayoutDue m.revision) m
+
+
+impose : A.PreparedSourceResponse -> Model
+impose prepared =
+    step (Prepared 0 (Ok prepared)) { initial | operation = Impose } |> laidOut
+
+
 tests : Test
 tests =
     describe "Validation and workspace transitions"
@@ -56,31 +83,105 @@ tests =
                 in
                 Expect.equal ( False, before.revision + 1, ( "", before.source ) ) ( after.pageOrganizer, after.revision, ( after.error, after.source ) )
             )
-        , test "Both oversized dimension inputs keep their intended ratio across a fitted layout"
+        , test "Typed oversized dimensions are kept exactly and explained, never fitted"
             (\_ ->
                 let
-                    base =
+                    typed =
                         { initial | operation = Impose, source = source }
+                            |> step (Field "finished-width" "72")
+                            |> laidOut
+                            |> step (Field "finished-height" "48")
+                            |> laidOut
 
-                    first =
-                        base |> step (Field "finished-width" "72")
-
-                    fittedFirst =
-                        step (LayoutDue first.revision) first
-
-                    second =
-                        step (Field "finished-height" "48") fittedFirst
-
-                    fittedBoth =
-                        step (LayoutDue second.revision) second
-
-                    committed =
-                        step (BrowserEvent (E.object [ ( "action", E.string "finishedSizeCommitted" ) ])) fittedBoth
-
-                    editedAgain =
-                        step (Field "finished-width" "10") committed
+                    rejected =
+                        step (LaidOut typed.revision (Err (Rejected 400 "finished cut size and selected bleed do not fit the parent sheet without clipping"))) typed
                 in
-                Expect.equal ( { width = 18, height = 12 }, { width = 10, height = 12 } ) ( fittedBoth.request.finishedCutSize, editedAgain.request.finishedCutSize )
+                Expect.all
+                    [ \_ -> Expect.equal { width = 72, height = 48 } typed.request.finishedCutSize
+                    , \_ -> Expect.equal (Just "72 × 48 in doesn't fit this 12 × 18 in sheet. Enter a smaller size or choose a larger sheet. The largest that fits is 18 × 12 in.") (sizeOverflow typed)
+                    , \_ -> Expect.equal ( "", Nothing ) ( rejected.error, rejected.toast )
+                    , \_ -> Expect.equal (sizeOverflow typed) (Just rejected.layoutError)
+                    ]
+                    ()
+            )
+        , test "A typed finished size survives sheet edits, including an in-progress custom sheet"
+            (\_ ->
+                case source of
+                    Nothing ->
+                        Expect.fail "Missing Rust prepared-source contract"
+
+                    Just prepared ->
+                        let
+                            typed =
+                                impose prepared |> step (Field "finished-width" "4") |> step (Field "finished-height" "6") |> laidOut
+
+                            -- Typing 13 then 19 passes through a valid 1-inch sheet.
+                            partial =
+                                typed |> step (Field "sheet" "custom") |> step (Field "sheet-width" "1") |> laidOut
+
+                            complete =
+                                partial |> step (Field "sheet-width" "13") |> laidOut |> step (Field "sheet-height" "1") |> laidOut |> step (Field "sheet-height" "19") |> laidOut
+
+                            wide =
+                                complete |> step (Field "finished-width" "20") |> laidOut
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal { width = 4, height = 6 } partial.request.finishedCutSize
+                            , \_ -> Expect.notEqual Nothing (sizeOverflow partial)
+                            , \_ -> Expect.equal ( { width = 4, height = 6 }, { width = 13, height = 19 } ) ( complete.request.finishedCutSize, complete.request.parentSheetSize )
+                            , \_ -> Expect.equal ( Nothing, "" ) ( sizeOverflow complete, complete.sizeNotice )
+                            , \_ -> Expect.equal { width = 20, height = 6 } wide.request.finishedCutSize
+                            , \_ -> Expect.equal (Just "20 × 6 in doesn't fit this 13 × 19 in sheet. Enter a smaller size or choose a larger sheet. The largest that fits is 19 × 5.7 in.") (sizeOverflow wide)
+                            ]
+                            ()
+            )
+        , test "An automatic size follows the sheet and is restored when the sheet grows back"
+            (\_ ->
+                case oversized of
+                    Nothing ->
+                        Expect.fail "Missing Rust prepared-source contract"
+
+                    Just prepared ->
+                        let
+                            start =
+                                impose prepared
+
+                            small =
+                                start |> step (Field "sheet" "8.5x11") |> laidOut
+
+                            partial =
+                                small |> step (Field "sheet" "custom") |> step (Field "sheet-width" "1") |> laidOut
+
+                            grown =
+                                partial |> step (Field "sheet-width" "12") |> laidOut |> step (Field "sheet-height" "18") |> laidOut
+                        in
+                        Expect.all
+                            [ \_ -> Expect.equal ( { width = 18, height = 12 }, "72 × 48 in doesn't fit this sheet. Reduced to 18 × 12 in." ) ( start.request.finishedCutSize, start.sizeNotice )
+                            , \_ -> Expect.equal { width = 11, height = 7.333 } small.request.finishedCutSize
+                            , \_ -> Expect.equal True (partial.request.finishedCutSize.width <= 1.5)
+                            , \_ -> Expect.equal ( { width = 18, height = 12 }, True ) ( grown.request.finishedCutSize, grown.autoFinishedSize )
+                            , \_ -> Expect.equal Nothing (sizeOverflow grown)
+                            ]
+                            ()
+            )
+        , test "A preset size is kept on a smaller sheet and the overflow is explained"
+            (\_ ->
+                case source of
+                    Nothing ->
+                        Expect.fail "Missing Rust prepared-source contract"
+
+                    Just prepared ->
+                        let
+                            r =
+                                initial.request
+
+                            preset =
+                                { id = "p", name = "Big", builtIn = False, finishedCutSize = { width = 10, height = 16 }, parentSheetSize = { width = 12, height = 18 }, impositionMode = r.impositionMode, finishedSizeMode = r.finishedSizeMode, artworkFit = r.artworkFit, sourceBleedOverride = Nothing, bleedHandling = r.bleedOption, createdBleedAmount = r.createdBleedAmount, gutter = r.gutter, orientationPreference = r.orientationPreference, sides = A.SidesSingle, layoutPreference = r.layoutMode, manual = Nothing, duplex = Nothing, outputPreference = A.OutputPreferenceCleanPdf }
+
+                            applied =
+                                impose prepared |> (\m -> { m | presets = [ preset ] }) |> step (ApplyPreset "p") |> laidOut |> step (Field "sheet" "8.5x11") |> laidOut
+                        in
+                        Expect.equal ( { width = 10, height = 16 }, True ) ( applied.request.finishedCutSize, sizeOverflow applied /= Nothing )
             )
         , test "Oversized landscape artwork uses the largest proportional fit, including a sheet quarter-turn"
             (\_ ->
@@ -99,7 +200,8 @@ tests =
                 in
                 Expect.all
                     [ \_ -> Expect.equal { width = 18, height = 12 } fitted.finishedCutSize
-                    , \_ -> Expect.equal { width = 11, height = 7.333333 } (I.fitToSheet { large | parentSheetSize = { width = 8.5, height = 11 } }).finishedCutSize
+                    , \_ -> Expect.equal { width = 11, height = 7.333 } (I.fitToSheet { large | parentSheetSize = { width = 8.5, height = 11 } }).finishedCutSize
+                    , \_ -> Expect.equal { width = 19, height = 1.425 } (I.fitToSheet { r | finishedCutSize = { width = 20, height = 1.5 }, parentSheetSize = { width = 13, height = 19 } }).finishedCutSize
                     , \_ -> Expect.equal { width = 17.625, height = 11.75 } bleed.finishedCutSize
                     , \_ -> Expect.equal r (I.fitToSheet r)
                     ]
@@ -358,7 +460,7 @@ tests =
             (\_ ->
                 let
                     failed =
-                        step (Catalog "presets" (Err Http.NetworkError)) initial
+                        step (Catalog "presets" (Err Unreachable)) initial
 
                     dismissed =
                         step (DismissToast 1) failed
@@ -372,7 +474,7 @@ tests =
                         step (Saved "recent-jobs" (Ok E.null)) initial
 
                     failed =
-                        step (Catalog "presets" (Err Http.NetworkError)) confirmed
+                        step (Catalog "presets" (Err Unreachable)) confirmed
                 in
                 Expect.equal failed.toast (step (DismissToast 1) failed).toast
             )
@@ -390,14 +492,14 @@ tests =
                         step (Saved "recent-jobs" (Ok E.null)) initial
 
                     next =
-                        confirmed |> step Clear |> step (Catalog "presets" (Err Http.NetworkError))
+                        confirmed |> step Clear |> step (Catalog "presets" (Err Unreachable))
                 in
                 Expect.equal next.toast (step (DismissToast 1) next).toast
             )
         , test "Resolving a failed catalog request removes its error toast"
             (\_ ->
                 initial
-                    |> step (Catalog "presets" (Err Http.NetworkError))
+                    |> step (Catalog "presets" (Err Unreachable))
                     |> step Retry
                     |> .toast
                     |> Expect.equal Nothing
@@ -417,8 +519,28 @@ tests =
                 [ { initial | chosenWidth = True, chosenHeight = True, savedName = "" }
                 , { initial | chosenWidth = True, chosenHeight = True, savedName = "Invalid grid", drafts = Dict.singleton "invalid:rows" "bad" }
                 ]
-                    |> List.map (step (Save "presets") >> .error >> String.isEmpty)
-                    |> Expect.equal [ False, False ]
+                    |> List.map (step (Save "presets") >> (\m -> ( m.error, m.nameError, m.retryKind )))
+                    |> Expect.equal [ ( "", "Enter a preset name.", "" ), ( "Complete a valid setup before saving.", "", "" ) ]
+            )
+        , test "A missing preset name is a field error that typing clears"
+            (\_ ->
+                { initial | chosenWidth = True, chosenHeight = True, savedName = "" }
+                    |> step (Save "presets")
+                    |> step (Field "name" "Shop cards")
+                    |> (\m -> ( m.nameError, m.toast ))
+                    |> Expect.equal ( "", Nothing )
+            )
+        , test "Saved-work confirmations say what happened"
+            (\_ ->
+                [ step (Saved "presets" (Ok E.null)) { initial | retryKind = "save:presets" }
+                , step (Saved "presets" (Ok E.null)) { initial | retryKind = "save:presets", editingPreset = Just "p1" }
+                , step (Saved "presets" (Ok E.null)) { initial | retryKind = "rename", editingPreset = Just "p1" }
+                , step (Saved "deleted:presets" (Ok E.null)) initial
+                , step (Saved "recent-jobs" (Ok E.null)) { initial | retryKind = "save:recent-jobs" }
+                , step (Saved "deleted:recent-jobs" (Ok E.null)) initial
+                ]
+                    |> List.map .notice
+                    |> Expect.equal [ "Preset saved.", "Preset updated.", "Preset renamed.", "Preset deleted.", "Recent job saved.", "Recent job deleted." ]
             )
         , test "Rotating a page preserves shared size, quantities and other artwork overrides"
             (\_ ->
@@ -444,41 +566,6 @@ tests =
                     , \_ -> Expect.equal before (step (RotateArtwork 2 45) before)
                     , \_ -> Expect.equal before (step (RotateArtwork 3 90) before)
                     , \_ -> Expect.equal False after.layoutReady
-                    ]
-                    ()
-            )
-        , test "Artwork rotation applies to all 200 pages by default and retains piece settings"
-            (\_ ->
-                let
-                    r =
-                        initial.request
-
-                    own =
-                        { pageNumber = 2, rotationDegrees = 180, finishedCutSize = Just { width = 3, height = 2 }, artworkFit = Just { mode = A.ArtworkFitModeCover, position = { x = 0.2, y = 0.7 } } }
-
-                    before =
-                        { initial | operation = Impose, request = { r | sourcePageCount = Just 200, pageOverrides = [ own ] } }
-
-                    after =
-                        step (Field "artwork-rotation" "90") before
-
-                    individual =
-                        after |> step (Toggle "per-artwork") |> step (Field "page" "2") |> step (Field "artwork-rotation" "270")
-
-                    reset =
-                        individual |> step (Toggle "per-artwork") |> step (Field "artwork-rotation" "0")
-                in
-                Expect.all
-                    [ \_ -> Expect.equal (List.repeat 200 90) (List.map .rotationDegrees after.request.pageOverrides)
-                    , \_ -> Expect.equal (Just { own | rotationDegrees = 90 }) (List.filter (\p -> p.pageNumber == 2) after.request.pageOverrides |> List.head)
-                    , \_ -> Expect.equal [ 90, 270, 90 ] (List.map (\page -> I.artworkRotation page individual.request) [ 1, 2, 200 ])
-                    , \_ -> Expect.equal (List.repeat 200 0) (List.map .rotationDegrees reset.request.pageOverrides)
-                    , \_ -> Expect.equal before.request.finishedCutSize after.request.finishedCutSize
-                    , \_ -> Expect.equal before.request.quantityRequested after.request.quantityRequested
-                    , \_ -> Expect.equal before.request.orientationPreference after.request.orientationPreference
-                    , \_ -> Expect.equal False after.layoutReady
-                    , \_ -> Expect.equal before (step (Field "artwork-rotation" "45") before)
-                    , \_ -> Expect.equal { before | busy = True } (step (RotateAllArtwork 90) { before | busy = True })
                     ]
                     ()
             )
@@ -596,17 +683,6 @@ tests =
                 in
                 Expect.equal ( ( Just "4.", False ), ( 4.25, False ) ) ( ( Dict.get "finished-width" partial.drafts, Main.validSetup partial ), ( complete.request.finishedCutSize.width, Dict.member "invalid:finished-width" complete.drafts ) )
             )
-        , test "Crop anchors include both exact endpoints"
-            (\_ ->
-                let
-                    first =
-                        step (Field "crop-x" "0") initial
-
-                    last =
-                        step (Field "crop-x" "1") first
-                in
-                Expect.equal ( Just 0, Just 1 ) ( Maybe.map (.position >> .x) first.request.artworkFit, Maybe.map (.position >> .x) last.request.artworkFit )
-            )
         , test "Cancellation advances identity and retains settings"
             (\_ ->
                 let
@@ -657,9 +733,46 @@ tests =
                 Expect.equal ( Nothing, True ) ( late.display, late.previewLoading )
             )
         , test "Page selection deduplicates and follows source order" (\_ -> Expect.equal (Ok [ 1, 2, 3, 5 ]) (V.pages 5 "5, 1-3, 2"))
-        , test "Page validation rejects reversed ranges, empty parts, zero and bounds"
+        , test "Page validation rejects reversed ranges, empty input, zero and bounds"
             (\_ ->
-                List.map (V.pages 5 >> Result.toMaybe) [ "3-1", "1,", "0", "6", "1.5" ] |> Expect.equal (List.repeat 5 Nothing)
+                List.map (V.pages 5 >> Result.toMaybe) [ "3-1", ",", "0", "6", "1.5" ] |> Expect.equal (List.repeat 5 Nothing)
+            )
+        , test "Page validation says what is wrong in plain words"
+            (\_ ->
+                [ V.pages 5 "6", V.pages 1 "2", V.pagesIn "These PDFs have" 9 "1-12", V.pages 5 "3-1", V.pages 5 "1.5", V.pages 5 "a-b", V.pages 5 "0", V.pages 5 " , " ]
+                    |> List.map
+                        (\result ->
+                            case result of
+                                Err reason ->
+                                    reason
+
+                                Ok _ ->
+                                    ""
+                        )
+                    |> Expect.equal
+                        [ "Page 6 doesn't exist. This PDF has 5 pages."
+                        , "Page 2 doesn't exist. This PDF has 1 page."
+                        , "Page 12 doesn't exist. These PDFs have 9 pages."
+                        , "Start a range with its lower page: 3-1 should be 1-3."
+                        , "Use numbers, commas and dashes, like 1-3, 5."
+                        , "Use numbers, commas and dashes, like 1-3, 5."
+                        , "Page numbers start at 1."
+                        , "Enter at least one page, like 1-3, 5."
+                        ]
+            )
+        , test "Page ranges accept dashes, stray spaces and doubled commas, and send the server's form"
+            (\_ ->
+                Expect.equal
+                    ( [ Ok [ 1, 2, 3 ], Ok [ 1, 2, 3 ], Ok [ 1, 3 ], Ok [ 2, 4, 5 ] ], [ "1-3", "1-3, 5", "1, 3", "2, 4-5" ] )
+                    ( List.map (V.pages 5) [ "1–3", "1 — 3", "1,,3", " 2 ,, 4 - 5, " ]
+                    , List.map V.normalizePages [ "1–3", "1 —3 ,5", "1,,3", " 2 ,, 4 - 5, " ]
+                    )
+            )
+        , test "Number messages state the allowed range and explain a decimal comma"
+            (\_ ->
+                Expect.equal
+                    [ Err "Enter a number from 0.01 to 100.", Err "Enter a number from 0.01 to 100.", Err "Use a point for decimals, like 12.5.", Err "Enter a whole number from 1 to 10000.", Err "Enter a whole number from 1 to 10000." ]
+                    [ V.number 0.01 100 "120", V.number 0.01 100 "abc", V.number 0.01 100 "12,5", V.whole 1 10000 "0" |> Result.map toFloat, V.whole 1 10000 "x" |> Result.map toFloat ]
             )
         , test "Numeric validation rejects partial, negative and fractional quantities"
             (\_ ->
@@ -673,7 +786,7 @@ tests =
                     |> Event.simulate (Event.custom "keydown" (E.object [ ( "key", E.string "Enter" ) ]))
                     |> (\event -> Expect.all [ Event.expect ApplyDialog, Event.expectPreventDefault ] event)
             )
-        , test "Bulk copies replace stale individual drafts for simplex and duplex, including zero"
+        , test "Bulk copies replace stale individual drafts for simplex and duplex"
             (\_ ->
                 let
                     apply sides count =
@@ -711,8 +824,8 @@ tests =
                 Expect.all
                     [ \_ -> apply A.SidesSingle 3
                     , \_ -> apply A.SidesDouble 3
-                    , \_ -> apply A.SidesSingle 0
-                    , \_ -> apply A.SidesDouble 0
+                    , \_ -> apply A.SidesSingle 1
+                    , \_ -> apply A.SidesDouble 10000
                     ]
                     ()
             )
@@ -729,7 +842,7 @@ tests =
                         in
                         Expect.equal ( before.request, "quantities" ) ( after.request, after.dialog )
                 in
-                Expect.all (List.map (\draft -> \_ -> check draft) [ "", "-1", "1.5", "10001" ]) ()
+                Expect.all (List.map (\draft -> \_ -> check draft) [ "", "0", "-1", "1.5", "10001" ]) ()
             )
         , test "Preset application retains artwork identity, overrides and quantities"
             (\_ ->
@@ -761,7 +874,7 @@ tests =
                         step (Field "mode" "repeat") before
 
                     edited =
-                        opened |> step (Quantity 0 "7") |> step CloseDialog
+                        opened |> step (Quantity 0 "7") |> step DoneDialog
 
                     reopened =
                         edited |> step (Field "mode" "unique") |> step (Field "mode" "repeat")
@@ -809,17 +922,6 @@ tests =
                 in
                 Expect.equal ( Just [ 2, 0, 4, 1 ], Just [ 3, 1 ] ) ( simplex.request.impressionQuantities, again.request.impressionQuantities )
             )
-        , test "Setup dimensions stay shared while a selected artwork override is enabled"
-            (\_ ->
-                let
-                    own =
-                        step (Field "artwork-width" "2") { initial | perArtwork = True, selectedPage = 2 }
-
-                    shared =
-                        step (Field "finished-width" "5") own
-                in
-                Expect.equal ( 5, Just { width = 2, height = 2 } ) ( shared.request.finishedCutSize.width, List.head shared.request.pageOverrides |> Maybe.andThen .finishedCutSize )
-            )
         , test "An invalid quantity rejects an outstanding layout response"
             (\_ ->
                 case layout of
@@ -847,16 +949,134 @@ tests =
                 in
                 Expect.equal ( ( "done", 100 ), ( "a=b.pdf", "a=b" ) ) ( ( job.state, job.percent ), ( job.filename, job.error ) )
             )
-        , test "Selecting an artwork scope cannot clear an invalid shared dimension"
+        , test "Selecting artwork on another page keeps an invalid shared dimension"
             (\_ ->
                 let
+                    r =
+                        initial.request
+
                     invalid =
-                        step (Field "finished-width" "4.") initial
+                        step (Field "finished-width" "4.") { initial | operation = Impose, request = { r | sourcePageCount = Just 2 } }
 
                     changed =
-                        step (Toggle "per-artwork") invalid |> step (Field "page" "2")
+                        step (SelectImpression 1 2) invalid
                 in
-                Expect.equal ( Just "4.", False ) ( Dict.get "finished-width" changed.drafts, Main.validSetup changed )
+                Expect.equal ( Just "4.", False, 2 ) ( Dict.get "finished-width" changed.drafts, Main.validSetup changed, changed.selectedPage )
+            )
+        , test "Unknown setup fields change nothing"
+            (\_ ->
+                let
+                    r =
+                        initial.request
+
+                    before =
+                        { initial | operation = Impose, request = { r | manual = Just { rows = 2, columns = 2, rotationDegrees = 0, margins = Just { top = 1, right = 1, bottom = 1, left = 1 } } } }
+                in
+                Expect.all (List.map (\key -> \_ -> Expect.equal before (step (Field key "3") before)) [ "margin-lft", "artwork-width", "crop-x", "page", "orientation", "artwork-rotation" ]) ()
+            )
+        , test "Cancelling copy quantity edits restores the copies the dialog opened with"
+            (\_ ->
+                let
+                    r =
+                        initial.request
+
+                    opened =
+                        step (OpenDialog "quantities") { initial | operation = Impose, request = { r | sourcePageCount = Just 3, impositionMode = A.ImpositionModeRepeat, impressionQuantities = Just [ 2, 3, 4 ], quantityRequested = 9 } }
+
+                    edited =
+                        opened |> step (Quantity 0 "9") |> step (Quantity 1 "abc")
+
+                    escaped =
+                        step (BrowserEvent (E.object [ ( "action", E.string "closeDialog" ) ])) edited
+
+                    done =
+                        opened |> step (Quantity 0 "9") |> step DoneDialog
+
+                    blocked =
+                        step DoneDialog edited
+                in
+                Expect.all
+                    [ \_ -> Expect.equal ( Just [ 2, 3, 4 ], Dict.empty, "" ) ( (step CloseDialog edited).request.impressionQuantities, (step CloseDialog edited).quantityDrafts, (step CloseDialog edited).dialog )
+                    , \_ -> Expect.equal ( Just [ 2, 3, 4 ], True ) ( escaped.request.impressionQuantities, Main.validSetup { escaped | chosenWidth = True, chosenHeight = True } )
+                    , \_ -> Expect.equal ( Just [ 9, 3, 4 ], "" ) ( done.request.impressionQuantities, done.dialog )
+                    , \_ -> Expect.equal "quantities" blocked.dialog
+                    , \_ -> Expect.equal (Just [ 9, 3, 4 ]) (done |> step (OpenDialog "quantities") |> step CloseDialog |> .request |> .impressionQuantities)
+                    ]
+                    ()
+            )
+        , test "Re-selecting the applied preset applies it again"
+            (\_ ->
+                case RustWire.cases |> List.filter (\( name, _ ) -> name == "GangUpPreset") |> List.head |> Maybe.andThen (Tuple.second >> D.decodeString A.gangUpPresetDecoder >> Result.toMaybe) of
+                    Nothing ->
+                        Expect.fail "Missing production preset fixture"
+
+                    Just p ->
+                        let
+                            choose =
+                                step (DropdownChanged "apply-preset" "" { state = Dropdown.initial, value = p.id })
+
+                            applied =
+                                choose { initial | presets = [ p ] }
+
+                            again =
+                                applied |> step (Field "gutter-horizontal" "0.75") |> choose
+                        in
+                        Expect.equal applied.request.gutter again.request.gutter
+            )
+        , test "Server failures show readable messages and offer Retry only when it can help"
+            (\_ ->
+                Expect.all
+                    [ \_ -> Expect.equal "Something went wrong on the server. Your files and settings are kept." (Failure.message (Rejected 500 "internal: panicked at src/main.rs"))
+                    , \_ -> Expect.equal "The server could not use this file or setting." (Failure.message (Rejected 400 "could not read PDF: PdfiumLibraryInternalError( PasswordError, )"))
+                    , \_ -> Expect.equal "The server is busy. Try again in a moment." (Failure.message (Rejected 503 "prepared source storage is full; try again later"))
+                    , \_ -> Expect.equal [ "The file is too large to upload.", "The file is too large to upload." ] (List.map (Rejected 413 >> Failure.message) [ "", "Payload Too Large" ])
+                    , \_ -> Expect.equal "a.pdf: This PDF is password-protected." (Failure.withFile (Just "a.pdf") (Rejected 400 "This PDF is password-protected."))
+                    , \_ -> Expect.equal "a.pdf is empty." (Failure.withFile (Just "a.pdf") (Rejected 400 "a.pdf is empty."))
+                    , \_ -> Expect.equal [ True, True, True, True, True, False, False ] (List.map Failure.retryable [ Unreachable, TimedOut, Rejected 429 "", Rejected 503 "", Rejected 500 "", Rejected 400 "", Rejected 413 "" ])
+                    ]
+                    ()
+            )
+        , test "Retry repeats the failed operation, or is not offered"
+            (\_ ->
+                let
+                    rejected =
+                        step (Catalog "presets" (Err (Rejected 400 "Bad catalog."))) initial
+
+                    invalidExport =
+                        step Submit initial
+
+                    retried =
+                        step Retry invalidExport
+
+                    preparing =
+                        { initial | busy = True, epoch = 3, retryKind = "prepare", jobKind = "prepare" }
+
+                    failedPrepare =
+                        step (Prepared 3 (Err (Rejected 502 ""))) preparing
+                in
+                Expect.all
+                    [ \_ -> Expect.equal ( "Bad catalog.", Maybe.map .retry rejected.toast ) ( rejected.error, Just False )
+                    , \_ -> Expect.equal ( "", Maybe.map .retry invalidExport.toast ) ( invalidExport.retryKind, Just False )
+                    , \_ -> Expect.equal ( False, invalidExport.error ) ( retried.busy, retried.error )
+                    , \_ -> Expect.equal ( "prepare", Maybe.map .retry failedPrepare.toast ) ( failedPrepare.retryKind, Just True )
+                    ]
+                    ()
+            )
+        , test "Cancelling the first file check returns home without Retry"
+            (\_ ->
+                let
+                    cancelled =
+                        step Cancel { initial | busy = True, phase = "Checking PDFs", retryKind = "inspection", jobKind = "inspection" }
+                in
+                Expect.equal ( "Cancelled.", "", Maybe.map .retry cancelled.toast ) ( cancelled.notice, cancelled.retryKind, Just False )
+            )
+        , test "Ending busy work returns lost focus to a rendered control"
+            (\_ ->
+                let
+                    ( _, cmd ) =
+                        Main.update Cancel { initial | busy = True }
+                in
+                Expect.notEqual Cmd.none cmd
             )
         , test "Late browser download errors cannot disturb a newer operation"
             (\_ ->

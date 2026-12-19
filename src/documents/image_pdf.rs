@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use super::pdf_io;
 use crate::{
     adapters::{BoundedBytes, FormData, UploadFile},
-    error::{AppError, AppResult},
+    error::{file_label, AppError, AppResult},
     progress::{report, ProgressCallback},
 };
 
@@ -60,14 +60,14 @@ impl Default for ImagePdfOptions {
 impl ImagePdfOptions {
     pub(crate) fn from_form(form: &FormData) -> AppResult<Self> {
         if form.field("layout").unwrap_or("single") != "single" {
-            return Err(AppError::bad_request("layout must be single"));
+            return Err(AppError::invalid_request("layout must be single"));
         }
         let page_size = match form.field("pageSize").unwrap_or("original") {
             "original" => ImagePdfPageSize::Original,
             "letter" => ImagePdfPageSize::Letter,
             "a4" => ImagePdfPageSize::A4,
             _ => {
-                return Err(AppError::bad_request(
+                return Err(AppError::invalid_request(
                     "pageSize must be original, letter, or a4",
                 ))
             }
@@ -77,7 +77,7 @@ impl ImagePdfOptions {
             "portrait" => ImagePdfOrientation::Portrait,
             "landscape" => ImagePdfOrientation::Landscape,
             _ => {
-                return Err(AppError::bad_request(
+                return Err(AppError::invalid_request(
                     "orientation must be auto, portrait, or landscape",
                 ))
             }
@@ -85,16 +85,20 @@ impl ImagePdfOptions {
         let fit = match form.field("imageFit").unwrap_or("contain") {
             "contain" => ImagePdfFit::Contain,
             "cover" => ImagePdfFit::Cover,
-            _ => return Err(AppError::bad_request("imageFit must be contain or cover")),
+            _ => {
+                return Err(AppError::invalid_request(
+                    "imageFit must be contain or cover",
+                ))
+            }
         };
         let margin_points = form
             .field("marginPoints")
             .unwrap_or("0")
             .parse::<f32>()
-            .map_err(|_| AppError::bad_request("marginPoints must be a number"))?;
+            .map_err(|_| AppError::bad_request("Enter the margin as a number."))?;
         if !margin_points.is_finite() || margin_points < 0.0 {
             return Err(AppError::bad_request(
-                "marginPoints must be a finite non-negative number",
+                "The margin can't be negative. Enter 0 or more.",
             ));
         }
         if page_size == ImagePdfPageSize::Original
@@ -102,14 +106,14 @@ impl ImagePdfOptions {
                 || fit != ImagePdfFit::Contain
                 || margin_points != 0.0)
         {
-            return Err(AppError::bad_request(
+            return Err(AppError::invalid_request(
                 "orientation, imageFit, and marginPoints require pageSize letter or a4",
             ));
         }
         if let Some((width, height)) = page_size.base_dimensions() {
             if margin_points * 2.0 >= width.min(height) {
                 return Err(AppError::bad_request(
-                    "marginPoints leaves no printable area on the selected page size",
+                    "The margin leaves no room for the image on this page size. Use a smaller margin.",
                 ));
             }
         }
@@ -486,8 +490,8 @@ fn preflight_image(file: UploadFile) -> AppResult<ImagePreflight> {
         Ok(image::ImageFormat::Jpeg) => SupportedImageFormat::Jpeg,
         Ok(image::ImageFormat::Png) => SupportedImageFormat::Png,
         _ => Err(AppError::bad_request(format!(
-            "could not decode `{}` for PDF: unsupported image format",
-            file.filename
+            "{} can't be used here. Choose PNG or JPEG images.",
+            file_label(&file.filename)
         )))?,
     };
     let (working_bytes, orientation) = match format {
@@ -497,9 +501,7 @@ fn preflight_image(file: UploadFile) -> AppResult<ImagePreflight> {
                 image::ImageFormat::Png,
             )
             .into_decoder()
-            .map_err(|err| {
-                AppError::bad_request(format!("could not read `{}`: {err}", file.filename))
-            })?;
+            .map_err(|err| damaged_image(&file.filename, err))?;
             let (width, height) = decoder.dimensions();
             let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
             (
@@ -513,13 +515,13 @@ fn preflight_image(file: UploadFile) -> AppResult<ImagePreflight> {
                 image::ImageFormat::Jpeg,
             )
             .into_decoder()
-            .map_err(|err| {
-                AppError::bad_request(format!("could not read `{}`: {err}", file.filename))
-            })?;
+            .map_err(|err| damaged_image(&file.filename, err))?;
             let (width, height) = decoder.dimensions();
             let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-            let needs_reencode =
-                orientation != Orientation::NoTransforms || jpeg_component_count(&file.bytes)? == 4;
+            let needs_reencode = orientation != Orientation::NoTransforms
+                || jpeg_component_count(&file.bytes)
+                    .map_err(|err| damaged_image(&file.filename, err))?
+                    == 4;
             let working_bytes = if needs_reencode {
                 checked_image_working_bytes(&file.filename, width, height, 12)?
             } else {
@@ -552,14 +554,14 @@ fn checked_image_working_bytes(
         .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
         .ok_or_else(|| {
             AppError::payload_too_large(format!(
-                "image `{filename}` dimensions {width} × {height} require an unrepresentable working buffer"
+                "{} is too large to convert ({width} × {height} pixels). Use a smaller image.",
+                file_label(filename)
             ))
         })?;
     if working_bytes > MAX_SINGLE_IMAGE_WORKING_BYTES {
         return Err(AppError::payload_too_large(format!(
-            "image `{filename}` dimensions {width} × {height} require an estimated {} MiB working buffer; the limit is {} MiB",
-            working_bytes / (1024 * 1024),
-            MAX_SINGLE_IMAGE_WORKING_BYTES / (1024 * 1024)
+            "{} is too large to convert ({width} × {height} pixels). Use a smaller image.",
+            file_label(filename)
         )));
     }
     Ok(working_bytes)
@@ -573,7 +575,9 @@ fn prepare_image(image: ImagePreflight) -> AppResult<PreparedImage> {
 }
 
 fn prepare_jpeg(file: UploadFile, orientation: Orientation) -> AppResult<PreparedImage> {
-    if jpeg_component_count(&file.bytes)? == 4 || orientation != Orientation::NoTransforms {
+    if jpeg_component_count(&file.bytes).map_err(|err| damaged_image(&file.filename, err))? == 4
+        || orientation != Orientation::NoTransforms
+    {
         return prepare_jpeg(
             reencode_jpeg_as_rgb(file, orientation)?,
             Orientation::NoTransforms,
@@ -584,7 +588,7 @@ fn prepare_jpeg(file: UploadFile, orientation: Orientation) -> AppResult<Prepare
         image::ImageFormat::Jpeg,
     )
     .into_decoder()
-    .map_err(|err| AppError::bad_request(format!("could not read `{}`: {err}", file.filename)))?;
+    .map_err(|err| damaged_image(&file.filename, err))?;
     let (width, height) = decoder.dimensions();
     let color_space = match decoder.color_type() {
         image::ColorType::L8 | image::ColorType::L16 => "DeviceGray",
@@ -615,12 +619,7 @@ fn prepare_jpeg(file: UploadFile, orientation: Orientation) -> AppResult<Prepare
 
 fn reencode_jpeg_as_rgb(file: UploadFile, orientation: Orientation) -> AppResult<UploadFile> {
     let mut image = image::load_from_memory_with_format(&file.bytes, image::ImageFormat::Jpeg)
-        .map_err(|error| {
-            AppError::bad_request(format!(
-                "could not decode JPEG `{}` for PDF: {error}",
-                file.filename
-            ))
-        })?;
+        .map_err(|error| damaged_image(&file.filename, error))?;
     image.apply_orientation(orientation);
     let image = image.into_rgb8();
     let mut bytes = Vec::new();
@@ -641,6 +640,21 @@ fn reencode_jpeg_as_rgb(file: UploadFile, orientation: Orientation) -> AppResult
         filename: file.filename,
         bytes: bytes.into(),
     })
+}
+
+/// Sentence for an image upload whose data cannot be decoded; the decoder
+/// detail is kept as the logged cause.
+fn damaged_image(
+    filename: &str,
+    error: impl std::error::Error + Send + Sync + 'static,
+) -> AppError {
+    AppError::bad_request_cause(
+        format!(
+            "{} could not be read as an image. It may be damaged; save it again and retry.",
+            file_label(filename)
+        ),
+        error,
+    )
 }
 
 fn jpeg_component_count(bytes: &[u8]) -> AppResult<u8> {
@@ -708,12 +722,7 @@ fn jpeg_component_count(bytes: &[u8]) -> AppResult<u8> {
 
 fn prepare_png(file: UploadFile, orientation: Orientation) -> AppResult<PreparedImage> {
     let mut decoded = image::load_from_memory_with_format(&file.bytes, image::ImageFormat::Png)
-        .map_err(|err| {
-            AppError::bad_request(format!(
-                "could not decode `{}` for PDF: {err}",
-                file.filename
-            ))
-        })?;
+        .map_err(|err| damaged_image(&file.filename, err))?;
     decoded.apply_orientation(orientation);
     let width = decoded.width() as usize;
     let height = decoded.height() as usize;
@@ -1186,7 +1195,9 @@ mod tests {
 
         let error = preflight_image(gif).unwrap_err();
 
-        assert!(error.to_string().contains("unsupported image format"));
+        assert!(error
+            .to_string()
+            .contains("animation.gif can't be used here"));
     }
 
     #[test]
@@ -1434,7 +1445,7 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("poster.png"));
         assert!(message.contains("8192 × 8192"));
-        assert!(message.contains("working buffer"));
+        assert!(message.contains("Use a smaller image"));
     }
 
     #[test]

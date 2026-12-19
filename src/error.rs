@@ -9,6 +9,61 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
+/// Body returned for unexpected server failures; the detail is only logged.
+pub(crate) const INTERNAL_ERROR_MESSAGE: &str =
+    "Something went wrong on the server. Try again in a moment.";
+/// Body returned when the PDF engine fails unexpectedly.
+pub(crate) const EXTERNAL_TOOL_MESSAGE: &str =
+    "The PDF couldn't be processed. Try again, or export the file again and retry.";
+/// Body returned for requests that do not match the API contract.
+pub(crate) const INVALID_REQUEST_MESSAGE: &str =
+    "PDF Tools sent a request this server couldn't use. Reload the page and try again.";
+/// Body returned when every operation or upload permit is in use.
+pub(crate) const BUSY_MESSAGE: &str = "The server is busy. Try again in a moment.";
+pub(crate) const STORAGE_FULL_MESSAGE: &str =
+    "The server is out of disk space. Free up space on the server, then try again.";
+pub(crate) const UPLOAD_TOO_LARGE_MESSAGE: &str =
+    "These files are larger than this server accepts. Use smaller files or fewer at once.";
+pub(crate) const UPLOAD_INTERRUPTED_MESSAGE: &str =
+    "The upload was interrupted. Check the connection and add the files again.";
+
+/// Response extension marking a body written for the user. Error responses
+/// without it (framework extractor rejections) are rewritten by the router.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClientMessageBody;
+
+/// Body returned when a JSON request is larger than the server accepts.
+pub(crate) const REQUEST_TOO_LARGE_MESSAGE: &str =
+    "This request is too large for the server. Reload PDF Tools and try again.";
+
+/// Longest file name shown in an error message before it is shortened.
+const MAX_DISPLAY_FILE_NAME_CHARS: usize = 60;
+
+/// Formats a client-supplied file name for an error sentence: path separators
+/// and control characters are removed and long names keep their start and
+/// extension around an ellipsis.
+pub(crate) fn file_label(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned = base
+        .chars()
+        .map(|c| if c.is_control() || c == '`' { ' ' } else { c })
+        .collect::<String>();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.trim_matches(['.', '-', ' ']).is_empty() {
+        return "This file".to_string();
+    }
+    let chars = cleaned.chars().collect::<Vec<_>>();
+    if chars.len() <= MAX_DISPLAY_FILE_NAME_CHARS {
+        return cleaned;
+    }
+    let tail = 12;
+    let head = MAX_DISPLAY_FILE_NAME_CHARS - tail - 1;
+    let mut shortened = chars[..head].iter().collect::<String>();
+    shortened.push('…');
+    shortened.extend(&chars[chars.len() - tail..]);
+    shortened
+}
+
 /// Result type returned by application operations.
 pub type AppResult<T> = Result<T, AppError>;
 
@@ -30,6 +85,10 @@ pub(crate) fn lock_mutex<'a, T>(
 pub enum AppError {
     /// The request was syntactically valid HTTP but contained invalid input.
     BadRequest(String),
+    /// The request did not match the API contract (unknown or malformed
+    /// parameters). Only a stale or broken client can send one, so the detail
+    /// is logged and the client receives a generic reload instruction.
+    InvalidRequest(String),
     /// Invalid request data was rejected with an underlying parser cause.
     BadRequestCause {
         /// Stable message safe to return to the client.
@@ -78,6 +137,11 @@ impl AppError {
         Self::BadRequest(message.into())
     }
 
+    /// Creates an API-contract error whose detail is logged, not shown.
+    pub fn invalid_request(detail: impl Into<String>) -> Self {
+        Self::InvalidRequest(detail.into())
+    }
+
     pub(crate) fn bad_request_cause(
         message: impl Into<String>,
         source: impl Error + Send + Sync + 'static,
@@ -119,7 +183,7 @@ impl AppError {
             io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
         ) {
             Self::InsufficientStorageCause {
-                message: "server storage is full; free space and try again".to_string(),
+                message: STORAGE_FULL_MESSAGE.to_string(),
                 source: Box::new(source),
             }
         } else {
@@ -146,8 +210,9 @@ impl AppError {
             | Self::Cancelled(message)
             | Self::BadRequestCause { message, .. }
             | Self::InsufficientStorageCause { message, .. } => message,
-            Self::ExternalTool(_) | Self::ExternalToolCause { .. } => "PDF processing failed",
-            Self::Internal(_) | Self::InternalCause { .. } => "internal server error",
+            Self::InvalidRequest(_) => INVALID_REQUEST_MESSAGE,
+            Self::ExternalTool(_) | Self::ExternalToolCause { .. } => EXTERNAL_TOOL_MESSAGE,
+            Self::Internal(_) | Self::InternalCause { .. } => INTERNAL_ERROR_MESSAGE,
         }
     }
 }
@@ -155,7 +220,9 @@ impl AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = match &self {
-            AppError::BadRequest(_) | AppError::BadRequestCause { .. } => StatusCode::BAD_REQUEST,
+            AppError::BadRequest(_)
+            | AppError::BadRequestCause { .. }
+            | AppError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::InsufficientStorageCause { .. } => StatusCode::INSUFFICIENT_STORAGE,
@@ -171,9 +238,16 @@ impl IntoResponse for AppError {
 
         if status.is_server_error() {
             tracing::error!(%status, error = %self, "request failed");
+        } else {
+            tracing::info!(%status, error = %self, "request rejected");
         }
 
-        (status, self.client_message().to_owned()).into_response()
+        (
+            status,
+            axum::Extension(ClientMessageBody),
+            self.client_message().to_owned(),
+        )
+            .into_response()
     }
 }
 
@@ -181,6 +255,7 @@ impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AppError::BadRequest(message)
+            | AppError::InvalidRequest(message)
             | AppError::PayloadTooLarge(message)
             | AppError::Unavailable(message)
             | AppError::RequestTimeout(message)
@@ -203,6 +278,7 @@ impl Error for AppError {
             | Self::ExternalToolCause { source, .. }
             | Self::InternalCause { source, .. } => Some(source.as_ref()),
             Self::BadRequest(_)
+            | Self::InvalidRequest(_)
             | Self::PayloadTooLarge(_)
             | Self::Unavailable(_)
             | Self::RequestTimeout(_)
@@ -222,9 +298,9 @@ impl From<io::Error> for AppError {
 impl From<axum::extract::multipart::MultipartError> for AppError {
     fn from(value: axum::extract::multipart::MultipartError) -> Self {
         if value.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            Self::PayloadTooLarge("upload is larger than the configured limit".to_string())
+            Self::PayloadTooLarge(UPLOAD_TOO_LARGE_MESSAGE.to_string())
         } else {
-            Self::bad_request_cause("could not read multipart upload", value)
+            Self::bad_request_cause(UPLOAD_INTERRUPTED_MESSAGE, value)
         }
     }
 }
@@ -289,11 +365,50 @@ mod tests {
             let error = AppError::storage_cause("could not write upload", io::Error::from(kind));
 
             assert!(matches!(error, AppError::InsufficientStorageCause { .. }));
-            assert_eq!(
-                error.client_message(),
-                "server storage is full; free space and try again"
-            );
+            assert_eq!(error.client_message(), STORAGE_FULL_MESSAGE);
             assert!(error.source().is_some());
+        }
+    }
+
+    #[test]
+    fn file_labels_are_short_and_safe_to_show() {
+        assert_eq!(file_label(r"C:\scans\menu.pdf"), "menu.pdf");
+        assert_eq!(file_label("../a`b\nc.pdf"), "a b c.pdf");
+        assert_eq!(file_label("..."), "This file");
+        let label = file_label(&format!("{}.pdf", "x".repeat(200)));
+        assert_eq!(label.chars().count(), MAX_DISPLAY_FILE_NAME_CHARS);
+        assert!(label.contains('…') && label.ends_with("xxxxxxxx.pdf"));
+    }
+
+    #[tokio::test]
+    async fn server_errors_never_expose_internal_detail() {
+        for (error, expected) in [
+            (
+                AppError::Internal("panicked at src/x.rs:12".to_string()),
+                INTERNAL_ERROR_MESSAGE,
+            ),
+            (
+                AppError::internal_cause(
+                    "could not write `/data/source-sessions/source-1.pdf`",
+                    io::Error::other("disk detail"),
+                ),
+                INTERNAL_ERROR_MESSAGE,
+            ),
+            (
+                AppError::external_tool("PdfiumLibraryInternalError(Unknown)"),
+                EXTERNAL_TOOL_MESSAGE,
+            ),
+            (
+                AppError::invalid_request("missing field `target`"),
+                INVALID_REQUEST_MESSAGE,
+            ),
+        ] {
+            let response = error.into_response();
+            assert!(response.extensions().get::<ClientMessageBody>().is_some());
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body, expected);
         }
     }
 

@@ -2,24 +2,83 @@ use std::path::Path;
 
 use bytes::Bytes;
 use lopdf::{Document as LoDocument, Object};
-use pdfium_render::prelude::{PdfDocument, PdfPageIndex, Pdfium};
+use pdfium_render::prelude::{PdfDocument, PdfPageIndex, Pdfium, PdfiumError, PdfiumInternalError};
 
 use super::page_selection::PageSelection;
 use crate::{
     adapters::BoundedBytes,
-    error::{AppError, AppResult},
+    error::{file_label, AppError, AppResult},
 };
 
-pub(crate) fn load_pdf<'a>(pdfium: &'a Pdfium, bytes: Bytes) -> AppResult<PdfDocument<'a>> {
+/// Loads a PDF from memory. `name` is the client-supplied file name, used to
+/// tell the user which upload could not be opened.
+pub(crate) fn load_pdf<'a>(
+    pdfium: &'a Pdfium,
+    bytes: Bytes,
+    name: Option<&str>,
+) -> AppResult<PdfDocument<'a>> {
     pdfium
         .load_pdf_from_byte_vec(bytes.into(), None)
-        .map_err(|err| AppError::bad_request(format!("could not read PDF: {err}")))
+        .map_err(|err| pdf_open_error(err, name))
 }
 
-pub(crate) fn load_pdf_path<'a>(pdfium: &'a Pdfium, path: &Path) -> AppResult<PdfDocument<'a>> {
+/// Loads a PDF from disk. `name` is the client-supplied file name.
+pub(crate) fn load_pdf_path<'a>(
+    pdfium: &'a Pdfium,
+    path: &Path,
+    name: Option<&str>,
+) -> AppResult<PdfDocument<'a>> {
     pdfium
         .load_pdf_from_file(path, None)
-        .map_err(|err| AppError::bad_request(format!("could not read PDF: {err}")))
+        .map_err(|err| pdf_open_error(err, name))
+}
+
+/// Maps a PDFium open failure to a sentence naming the file. The PDFium error
+/// kind is kept as the logged cause instead of being shown to the user.
+pub(crate) fn pdf_open_error(error: PdfiumError, name: Option<&str>) -> AppError {
+    let message = match &error {
+        PdfiumError::PdfiumLibraryInternalError(
+            PdfiumInternalError::PasswordError | PdfiumInternalError::SecurityError,
+        ) => format!(
+            "{} is password-protected. Remove the password, then add it again.",
+            pdf_label(name)
+        ),
+        _ => unreadable_pdf_message(name),
+    };
+    AppError::bad_request_cause(message, error)
+}
+
+/// Sentence for a PDF whose structure cannot be parsed.
+pub(crate) fn unreadable_pdf_message(name: Option<&str>) -> String {
+    format!(
+        "{} could not be read. It may be damaged; export it again and retry.",
+        pdf_label(name)
+    )
+}
+
+fn pdf_label(name: Option<&str>) -> String {
+    name.map_or_else(|| "This PDF".to_string(), file_label)
+}
+
+/// Sentence for a PDF that the structural (lopdf) parser cannot open.
+pub(crate) fn lopdf_open_error_message(error: &lopdf::Error) -> String {
+    lopdf_message(error, None)
+}
+
+/// Like [`lopdf_open_error_message`], naming the client-supplied file.
+pub(crate) fn lopdf_open_error_message_for(error: &lopdf::Error, name: &str) -> String {
+    lopdf_message(error, Some(name))
+}
+
+fn lopdf_message(error: &lopdf::Error, name: Option<&str>) -> String {
+    if matches!(error, lopdf::Error::Decryption(_)) {
+        format!(
+            "{} is password-protected. Remove the password, then add it again.",
+            pdf_label(name)
+        )
+    } else {
+        unreadable_pdf_message(name)
+    }
 }
 
 pub(crate) fn create_pdf<'a>(pdfium: &'a Pdfium, action: &str) -> AppResult<PdfDocument<'a>> {
@@ -61,10 +120,11 @@ pub(crate) fn page_count(count: PdfPageIndex) -> AppResult<usize> {
 pub(crate) fn page_index(page_number: usize) -> AppResult<PdfPageIndex> {
     let zero_based = page_number
         .checked_sub(1)
-        .ok_or_else(|| AppError::bad_request("page numbers start at 1"))?;
+        .ok_or_else(|| AppError::bad_request("Page numbers start at 1."))?;
 
-    PdfPageIndex::try_from(zero_based)
-        .map_err(|_| AppError::bad_request(format!("page {page_number} is out of range")))
+    PdfPageIndex::try_from(zero_based).map_err(|_| {
+        AppError::bad_request(format!("Page {page_number} doesn't exist in this PDF."))
+    })
 }
 
 pub(crate) fn resolve_pages(
@@ -108,19 +168,19 @@ mod tests {
             resolve_pages(PageSelection::Pages(vec![]), 2, "empty")
                 .unwrap_err()
                 .to_string(),
-            "no page numbers specified"
+            "Enter the pages to use, for example 1-3, 5."
         );
         assert_eq!(
             resolve_pages(PageSelection::Pages(vec![3]), 2, "empty")
                 .unwrap_err()
                 .to_string(),
-            "page 3 is out of range; PDF has 2 pages"
+            "Page 3 doesn't exist; this PDF has 2 pages. Choose pages 1-2."
         );
         assert_eq!(
             resolve_pages(PageSelection::Pages(vec![0]), 2, "empty")
                 .unwrap_err()
                 .to_string(),
-            "page numbers start at 1"
+            "Page numbers start at 1."
         );
     }
 }

@@ -14,7 +14,7 @@ pub(crate) fn report(
 ) -> AppResult<()> {
     if let Some(progress) = progress {
         if progress(percent, stage.into()) {
-            return Err(AppError::Cancelled("operation was cancelled".to_string()));
+            return Err(AppError::Cancelled("The job was cancelled.".to_string()));
         }
     }
     Ok(())
@@ -48,7 +48,7 @@ mod tests {
     fn cancelled_progress_stops_cooperative_work() {
         let progress: ProgressCallback = Arc::new(|_, _| true);
         let error = report(&Some(progress), 50, "Rendering page").unwrap_err();
-        assert_eq!(error.to_string(), "operation was cancelled");
+        assert_eq!(error.to_string(), "The job was cancelled.");
         assert!(matches!(error, AppError::Cancelled(_)));
     }
 

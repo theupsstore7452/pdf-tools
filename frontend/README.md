@@ -74,7 +74,8 @@ shared browser-library submodule or OCaml toolchain dependency.
   identity, theme appearance, native dialog focus, file-row focus, and source lease
   ownership on page exit.
 - `browserEvents`: preview URL results/errors with tokens, download results with
-  epoch tokens, pointer crop coordinates, theme changes, and visibility events.
+  epoch tokens, theme changes, and visibility events. Failed fetches report
+  their HTTP status so Elm chooses the message and whether Retry is offered.
 
 A single preview scheduler sends at most four pages per request, serially.
 Transient failures retry at most three times. The cache is bounded to 32 assets
@@ -86,7 +87,15 @@ lease is renewed every ten minutes and when the page becomes visible. Page exit
 releases the source with a keepalive request; server expiry remains the fallback.
 
 The bridge also adapts native `FileList` drop events into an array of original
-File objects for Elm's decoder. It contains no PDF processing or layout solver.
+File objects for Elm's decoder. It contains no PDF processing or layout
+solver. It opens the artwork menu from a sheet piece (right-click,
+Enter, Shift+F10) or from the visible **Rotate page N** button, and moves focus
+between sheet pieces with the arrow keys, Home and End; the sheet is one tab stop.
+
+Notifications are announced through two live regions Elm always renders: a polite
+`role=status` for progress phases and confirmations and an assertive `role=alert`
+for errors. Each message is a new keyed child of its region; the visible toasts
+(`data-kind` error, success, info or progress) are not live regions themselves.
 
 ## Verification
 

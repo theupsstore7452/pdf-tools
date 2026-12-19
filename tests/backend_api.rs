@@ -24,6 +24,10 @@ use pdfium_render::prelude::{
 };
 use serial_test::serial;
 use tokio::time::{sleep, Instant};
+
+/// Body for requests that break the API contract (only a stale or broken client).
+const INVALID_REQUEST: &str =
+    "PDF Tools sent a request this server couldn't use. Reload the page and try again.";
 use tower::ServiceExt;
 use zip::ZipArchive;
 
@@ -737,6 +741,7 @@ async fn json_body_validation_happens_before_operation_admission() {
     let response = send(state, request).await;
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_text(response).await, INVALID_REQUEST);
 }
 
 #[tokio::test]
@@ -822,7 +827,7 @@ async fn multipart_uploads_over_configured_limit_return_413() {
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(
         body_text(response).await,
-        "upload is larger than the configured limit"
+        "These files are larger than this server accepts. Use smaller files or fewer at once."
     );
 }
 
@@ -843,7 +848,10 @@ async fn oversized_multipart_text_fields_return_413_before_json_parsing() {
     .await;
 
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    assert!(body_text(response).await.contains("65536 bytes"));
+    assert_eq!(
+        body_text(response).await,
+        "The settings sent with these files were too large for the server. Reload PDF Tools and try again."
+    );
 }
 
 #[tokio::test]
@@ -863,7 +871,7 @@ async fn multipart_uploads_under_configured_limit_reach_handler_validation() {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_text(response).await, "unknown job action");
+    assert_eq!(body_text(response).await, INVALID_REQUEST);
 }
 
 #[tokio::test]
@@ -906,9 +914,7 @@ async fn convert_endpoint_validation_errors_are_precise() {
     )
     .await;
     assert_eq!(missing_target.status(), StatusCode::BAD_REQUEST);
-    assert!(body_text(missing_target)
-        .await
-        .contains("missing field `target`"));
+    assert_eq!(body_text(missing_target).await, INVALID_REQUEST);
 
     let bad_image = send(
         state.clone(),
@@ -922,7 +928,10 @@ async fn convert_endpoint_validation_errors_are_precise() {
     )
     .await;
     assert_eq!(bad_image.status(), StatusCode::BAD_REQUEST);
-    assert!(body_text(bad_image).await.contains("notes.txt"));
+    assert_eq!(
+        body_text(bad_image).await,
+        "notes.txt can't be used here. Choose PNG or JPEG images."
+    );
 
     let bad_pdf = send(
         state,
@@ -936,7 +945,10 @@ async fn convert_endpoint_validation_errors_are_precise() {
     )
     .await;
     assert_eq!(bad_pdf.status(), StatusCode::BAD_REQUEST);
-    assert!(body_text(bad_pdf).await.contains("notes.txt"));
+    assert_eq!(
+        body_text(bad_pdf).await,
+        "notes.txt isn't a PDF. Choose a PDF file."
+    );
 }
 
 #[tokio::test]
@@ -955,7 +967,7 @@ async fn merge_and_split_validation_errors_do_not_enter_pdfium_work() {
     )
     .await;
     assert_eq!(merge.status(), StatusCode::BAD_REQUEST);
-    assert!(body_text(merge).await.contains("at least two"));
+    assert_eq!(body_text(merge).await, "Add at least two PDFs to combine.");
 
     let split = send(
         state,
@@ -966,7 +978,7 @@ async fn merge_and_split_validation_errors_do_not_enter_pdfium_work() {
     )
     .await;
     assert_eq!(split.status(), StatusCode::BAD_REQUEST);
-    assert!(body_text(split).await.contains("missing field `pages`"));
+    assert_eq!(body_text(split).await, INVALID_REQUEST);
 }
 
 #[tokio::test]
@@ -1025,7 +1037,7 @@ async fn configured_download_limit_is_enforced() {
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert!(body_text(response)
         .await
-        .contains("configured 1-byte limit"));
+        .contains("larger than this server allows (1 byte)"));
 }
 
 #[tokio::test]
@@ -1203,7 +1215,7 @@ async fn gang_up_layout_rejects_invalid_quantity_and_returns_expected_grid() {
     )
     .await;
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
-    assert!(body_text(invalid).await.contains("quantity"));
+    assert_eq!(body_text(invalid).await, "Enter at least 1 copy.");
 
     let response = send(
         state,
@@ -1293,7 +1305,7 @@ async fn gang_up_layout_accepts_manual_source_bleed_and_reports_clipped_gutters(
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     assert!(body_text(invalid)
         .await
-        .contains("finished cut size must equal the source PDF size"));
+        .contains("the finished size must be the artwork size minus the bleed"));
 }
 
 #[tokio::test]
@@ -1328,7 +1340,7 @@ async fn gang_up_layout_routes_enforce_work_limits() {
     assert!(bounded["piecesPerSheet"].as_u64().unwrap() <= 512);
 
     for (request, expected) in [
-        (oversized, "cannot exceed"),
+        (oversized, "can't be more than"),
         (too_many_impressions, "requested pieces"),
         (too_many_sides, "sheet sides"),
     ] {
@@ -1568,7 +1580,7 @@ async fn gang_up_export_uses_supplied_outer_artwork_without_changing_finished_si
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     assert!(body_text(invalid)
         .await
-        .contains("does not contain 0.1250 in of artwork outside every finished edge"));
+        .contains("doesn't extend 0.1250 in past the cut line on every edge"));
 }
 
 #[tokio::test]
@@ -2292,7 +2304,7 @@ async fn gang_up_export_rejects_double_sided_jobs_without_a_back_page() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(body_text(response)
         .await
-        .contains("double-sided gang-up export requires a source PDF with at least two pages"));
+        .contains("Double-sided printing needs at least two artwork pages"));
 }
 
 #[tokio::test]
@@ -2320,7 +2332,7 @@ async fn gang_up_export_rejects_invalid_layout_request_json() {
     .await;
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_text(response).await, "layoutRequest is not valid JSON");
+    assert_eq!(body_text(response).await, INVALID_REQUEST);
 }
 
 #[tokio::test]
@@ -2586,7 +2598,8 @@ async fn prepared_gang_up_source_exports_without_a_second_upload() {
     .await;
     let expired_id = body_text(expired_export).await;
     let expired_status = wait_for_job_status(state, &expired_id, "error").await;
-    assert!(expired_status.contains("prepared source PDF was not found or expired"));
+    assert!(expired_status
+        .contains("This file is no longer open on the server. Add it again to continue."));
 }
 
 #[tokio::test]
@@ -2880,7 +2893,7 @@ async fn streamed_impose_source_intake_enforces_its_own_total_byte_limit() {
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert!(body_text(response)
         .await
-        .contains("configured 1 MiB total upload limit"));
+        .contains("more than this server accepts (1 MB in total)"));
     assert_eq!(impose_staging_paths(&state), staging_before);
 }
 
@@ -2941,7 +2954,7 @@ async fn job_impose_action_is_not_a_generic_job_tool() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_text(response).await, "unknown job action");
+    assert_eq!(body_text(response).await, INVALID_REQUEST);
 }
 
 #[tokio::test]
@@ -2957,7 +2970,7 @@ async fn jobs_unknown_action_is_rejected_at_the_boundary() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_text(response).await, "unknown job action");
+    assert_eq!(body_text(response).await, INVALID_REQUEST);
 }
 
 #[tokio::test]
@@ -2996,7 +3009,7 @@ async fn job_status_and_download_errors_are_reported() {
     let cancelled_fields = parse_status_lines(&body_text(cancelled_status).await);
     assert_eq!(
         cancelled_fields.get("error").map(String::as_str),
-        Some("operation was cancelled")
+        Some("The job was cancelled.")
     );
 }
 
@@ -3045,4 +3058,124 @@ async fn job_convert_pdf_download_can_be_retried() {
     let second_download = send(state, get_request(&format!("/jobs/{id}/download"))).await;
     assert_eq!(second_download.status(), StatusCode::OK);
     assert!(body_bytes(second_download).await.starts_with(b"%PDF-"));
+}
+
+fn password_protected_pdf_bytes(pdfium: &Pdfium) -> Vec<u8> {
+    let mut document = LoDocument::load_mem(&sample_pdf_bytes(pdfium, 1)).unwrap();
+    let version = lopdf::EncryptionVersion::V2 {
+        document: &document,
+        owner_password: "owner",
+        user_password: "user",
+        key_length: 128,
+        permissions: lopdf::Permissions::all(),
+    };
+    let state = lopdf::EncryptionState::try_from(version).unwrap();
+    document.encrypt(&state).unwrap();
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[tokio::test]
+#[serial(pdfium)]
+async fn unusable_uploads_name_the_file_and_say_what_to_do() {
+    let Some(state) = state_or_skip() else {
+        return;
+    };
+    let pdfium = state.pdfium();
+    let cases = [
+        (
+            "/pdf/inspect",
+            vec![upload_part(
+                "files",
+                "locked.pdf",
+                password_protected_pdf_bytes(&pdfium),
+            )],
+            "locked.pdf is password-protected. Remove the password, then add it again.",
+        ),
+        (
+            "/pdf/inspect",
+            vec![upload_part(
+                "files",
+                "scan.pdf",
+                b"%PDF-1.7\nthis is not a PDF body".to_vec(),
+            )],
+            "scan.pdf could not be read. It may be damaged; export it again and retry.",
+        ),
+        (
+            "/pdf/inspect",
+            vec![upload_part("files", "empty.pdf", Vec::new())],
+            "empty.pdf is empty (0 bytes). Choose another file.",
+        ),
+        (
+            "/convert",
+            vec![
+                text_part("target", "pdf"),
+                upload_part("files", "fake.png", b"not really a png".to_vec()),
+            ],
+            "fake.png can't be used here. Choose PNG or JPEG images.",
+        ),
+        (
+            "/merge",
+            vec![
+                upload_part("files", "one.pdf", sample_pdf_bytes(&pdfium, 1)),
+                upload_part("files", "broken.pdf", b"%PDF-1.7\nbroken".to_vec()),
+            ],
+            "broken.pdf could not be read. It may be damaged; export it again and retry.",
+        ),
+    ];
+    for (path, parts, expected) in cases {
+        let response = send(state.clone(), multipart_request(path, parts)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{expected}");
+        assert_eq!(body_text(response).await, expected);
+    }
+
+    let response = send(
+        state.clone(),
+        multipart_request(
+            "/jobs",
+            vec![
+                text_part("action", "convert"),
+                text_part("target", "png"),
+                upload_part("files", "locked.pdf", password_protected_pdf_bytes(&pdfium)),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let id = body_text(response).await;
+    let status = parse_status_lines(&wait_for_job_status(state, &id, "error").await);
+    assert_eq!(
+        status.get("error").map(String::as_str),
+        Some("locked.pdf is password-protected. Remove the password, then add it again.")
+    );
+}
+
+#[tokio::test]
+#[serial(pdfium)]
+async fn impose_intake_names_a_password_protected_upload() {
+    let Some(state) = state_or_skip() else {
+        return;
+    };
+    let pdfium = state.pdfium();
+    for parts in [
+        vec![upload_part(
+            "files",
+            "locked.pdf",
+            password_protected_pdf_bytes(&pdfium),
+        )],
+        vec![
+            upload_part("files", "locked.pdf", password_protected_pdf_bytes(&pdfium)),
+            upload_part("files", "card.png", sample_png_bytes()),
+        ],
+    ] {
+        let response = send(state.clone(), multipart_request("/gang-up/sources", parts)).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let id = body_text(response).await;
+        let status = parse_status_lines(&wait_for_job_status(state.clone(), &id, "error").await);
+        assert_eq!(
+            status.get("error").map(String::as_str),
+            Some("locked.pdf is password-protected. Remove the password, then add it again.")
+        );
+    }
 }

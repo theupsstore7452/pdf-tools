@@ -360,7 +360,7 @@ fn duplex_requires_even_pages_and_matching_individual_cuts() {
     assert!(generate(r.clone())
         .unwrap_err()
         .to_string()
-        .contains("front and back finished sizes"));
+        .contains("Front and back pages must have the same finished size"));
     r.page_overrides.push(PageOverride {
         rotation_degrees: 0,
         page_number: 2,

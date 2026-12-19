@@ -2,8 +2,11 @@ port module Main exposing (init, main, update, validSetup)
 
 import Api.Generated as A
 import Browser
+import Bytes
+import Bytes.Decode
 import Da.Reorderable as Reorderable
 import Dict
+import Failure exposing (Failure)
 import File
 import File.Download
 import File.Select
@@ -81,12 +84,12 @@ init theme =
       , pageLoading = False
       , pageError = ""
       , pageOrderState = Reorderable.initial
-      , sizeInput = Nothing
       , sizeNotice = ""
       , source = Nothing
       , revision = 0
       , layout = Nothing
       , layoutReady = False
+      , layoutError = ""
       , display = Nothing
       , previewToken = 0
       , previewLoading = False
@@ -102,17 +105,19 @@ init theme =
       , autoFinishedSize = True
       , drafts = Dict.empty
       , quantityDrafts = Dict.empty
+      , quantitySnapshot = Nothing
       , repeatSingle = []
       , repeatDouble = []
       , selectedPage = 1
       , selectedImpression = Nothing
       , artworkMenu = Nothing
-      , perArtwork = False
       , theme = theme
       , dialog = ""
       , rangeDraft = "1"
+      , rangeChecked = False
       , bulkDraft = "1"
       , savedName = ""
+      , nameError = ""
       , editingPreset = Nothing
       , presets = []
       , recent = []
@@ -120,6 +125,7 @@ init theme =
       , workspaceMenu = False
       , presetsOpen = False
       , dropdowns = Dict.empty
+      , focusAfter = ""
       }
     , Cmd.batch (List.map catalog [ "presets", "recent-jobs" ])
     )
@@ -135,56 +141,83 @@ bridge action args =
     resources (E.object (( "action", E.string action ) :: args))
 
 
-httpError : Http.Error -> String
-httpError error =
-    case error of
-        Http.BadUrl _ ->
-            "The request URL is invalid."
+{-| `focus` moves focus now; `restoreFocus` only when focus was lost to the
+page body. A file row receives focus on its Remove action.
+-}
+focusCommand : String -> String -> Cmd Msg
+focusCommand action id =
+    bridge action
+        (( "id", E.string id )
+            :: (if String.startsWith "file-queue-item-" id then
+                    [ ( "selector", E.string "button[aria-label^='Remove']" ) ]
 
-        Http.Timeout ->
-            "The server took too long. Your files and settings are retained. Retry."
-
-        Http.NetworkError ->
-            "Could not reach the server. Check your connection and retry."
-
-        Http.BadStatus code ->
-            "The server rejected the request (" ++ String.fromInt code ++ ")."
-
-        Http.BadBody detail ->
-            detail
+                else
+                    []
+               )
+        )
 
 
-expect : (Result Http.Error a -> Msg) -> (String -> Result String a) -> Http.Expect Msg
+expect : (Result Failure a -> Msg) -> (String -> Result String a) -> Http.Expect Msg
 expect tag parse =
     Http.expectStringResponse tag
         (\response ->
             case response of
-                Http.BadUrl_ url ->
-                    Err (Http.BadUrl url)
+                Http.BadUrl_ _ ->
+                    Err Failure.Unreadable
 
                 Http.Timeout_ ->
-                    Err Http.Timeout
+                    Err Failure.TimedOut
 
                 Http.NetworkError_ ->
-                    Err Http.NetworkError
+                    Err Failure.Unreachable
 
                 Http.BadStatus_ metadata body ->
-                    Err
-                        (Http.BadBody
-                            (if String.isEmpty body then
-                                "Server returned HTTP " ++ String.fromInt metadata.statusCode ++ ". Retry the request."
-
-                             else
-                                body
-                            )
-                        )
+                    Err (Failure.Rejected metadata.statusCode body)
 
                 Http.GoodStatus_ _ body ->
-                    Result.mapError Http.BadBody (parse body)
+                    Result.mapError (\_ -> Failure.Unreadable) (parse body)
         )
 
 
-jsonExpect : (Result Http.Error a -> Msg) -> D.Decoder a -> Http.Expect Msg
+{-| Report a failed request. Retry repeats `kind` and is offered only when
+retrying can help; a rejected file or setting needs a different choice.
+-}
+failed : String -> Maybe String -> Failure -> Model -> Model
+failed kind file failure m =
+    { m
+        | error = Failure.withFile file failure
+        , retryKind =
+            if Failure.retryable failure then
+                kind
+
+            else
+                ""
+    }
+
+
+{-| Report something the person needs to correct; Retry cannot help.
+-}
+problem : String -> Model -> Model
+problem message m =
+    { m | error = message, retryKind = "" }
+
+
+fileName : Model -> Int -> Maybe String
+fileName m id =
+    (m.pending ++ m.files ++ m.attempted) |> List.filter (\f -> f.id == id) |> List.head |> Maybe.map (.file >> File.name)
+
+
+singleFileName : List Selected -> Maybe String
+singleFileName files =
+    case files of
+        [ one ] ->
+            Just (File.name one.file)
+
+        _ ->
+            Nothing
+
+
+jsonExpect : (Result Failure a -> Msg) -> D.Decoder a -> Http.Expect Msg
 jsonExpect tag decoder =
     expect tag (D.decodeString decoder >> Result.mapError D.errorToString)
 
@@ -212,6 +245,47 @@ delete url =
     request "DELETE" url Http.emptyBody (expect (\_ -> NoOp) Ok) Nothing
 
 
+deleteSource : String -> Cmd Msg
+deleteSource id =
+    delete ("gang-up/sources/" ++ id)
+
+
+deleteSourceOf : Maybe A.PreparedSourceResponse -> Cmd Msg
+deleteSourceOf =
+    Maybe.map (.sourceId >> deleteSource) >> Maybe.withDefault Cmd.none
+
+
+deleteJob : String -> Cmd Msg
+deleteJob id =
+    delete ("jobs/" ++ id)
+
+
+deleteJobOf : Maybe String -> Cmd Msg
+deleteJobOf =
+    Maybe.map deleteJob >> Maybe.withDefault Cmd.none
+
+
+{-| The organizer's own workspace source, when this model owns it.
+-}
+deleteOwnedPageSource : Model -> Cmd Msg
+deleteOwnedPageSource m =
+    if m.pageSourceOwned then
+        Maybe.map deleteSource m.pageSource |> Maybe.withDefault Cmd.none
+
+    else
+        Cmd.none
+
+
+{-| Settings changed into an invalid state: withdraw the pending layout and
+preview so no stale result can be shown as current.
+-}
+invalidateLayout : Model -> ( Model, Cmd Msg )
+invalidateLayout m =
+    ( { m | revision = m.revision + 1, previewToken = m.previewToken + 1, previewLoading = False, layoutReady = False, layoutError = "" }
+    , Cmd.batch [ Http.cancel "layout", bridge "cancelPreview" [] ]
+    )
+
+
 catalog : String -> Cmd Msg
 catalog name =
     Http.get { url = "gang-up/" ++ name, expect = jsonExpect (Catalog name) D.value }
@@ -233,26 +307,49 @@ intake append files m =
         ( m, Cmd.none )
 
     else if m.operation == YardSign && (List.length files /= 1 || not (List.all isPdf files)) then
-        ( { m | error = "Choose one PDF for Yard Signs." }, Cmd.none )
+        ( problem "Choose one PDF for Yard Signs." m, Cmd.none )
 
     else if List.any (\f -> not (isPdf f || isImage f)) files then
-        ( { m | error = "Choose PDF, PNG, or JPEG files." }, Cmd.none )
+        let
+            rejected =
+                List.filter (\f -> not (isPdf f || isImage f)) files |> List.map File.name
+
+            named =
+                case rejected of
+                    [ one ] ->
+                        one
+
+                    first :: rest ->
+                        first
+                            ++ " and "
+                            ++ String.fromInt (List.length rest)
+                            ++ (if List.length rest == 1 then
+                                    " other file"
+
+                                else
+                                    " other files"
+                               )
+
+                    [] ->
+                        "This file"
+        in
+        ( problem (named ++ " can't be used. Choose PDF, PNG, or JPEG files.") m, Cmd.none )
 
     else if List.isEmpty m.files && (m.preferredTool |> Maybe.map (\op -> not (List.member op (operations (List.indexedMap (\i f -> { id = i, file = f, pages = 0 }) files))))) == Just True then
-        ( { m
-            | error =
-                if m.preferredTool == Just Merge && List.length files < 2 && List.all isPdf files then
-                    "Choose at least two PDFs to combine, or select a different tool."
+        ( problem
+            (if m.preferredTool == Just Merge && List.length files < 2 && List.all isPdf files then
+                "Choose at least two PDFs to combine, or select a different tool."
 
-                else if m.preferredTool == Just ImagePdf then
-                    "Choose PNG or JPEG images for Images to PDF, or select a different tool."
+             else if m.preferredTool == Just ImagePdf then
+                "Choose PNG or JPEG images for Images to PDF, or select a different tool."
 
-                else if m.preferredTool == Just Split && List.length files /= 1 then
-                    "Choose one PDF to extract pages. To work with several PDFs, combine them first."
+             else if m.preferredTool == Just Split && List.length files /= 1 then
+                "Choose one PDF to extract pages. To work with several PDFs, combine them first."
 
-                else
-                    "Choose PDF files for this tool, or select Impose artwork to use PDFs and images together."
-          }
+             else
+                "Choose PDF files for this tool, or select Impose artwork to use PDFs and images together."
+            )
+            m
         , Cmd.none
         )
 
@@ -268,13 +365,45 @@ intake append files m =
                     ++ List.indexedMap (\i f -> { id = m.nextId + i, file = f, pages = 0 }) files
 
             next =
-                { m | pending = selected, attempted = selected, nextId = m.nextId + List.length files, epoch = m.epoch + 1, busy = True, progress = 0, error = "", notice = "", phase = "Checking PDFs", retryKind = "inspection", job = Nothing }
+                { m | pending = selected, attempted = selected, nextId = m.nextId + List.length files, epoch = m.epoch + 1, busy = True, progress = 0, error = "", notice = "", phase = "Checking PDFs", jobKind = "inspection", retryKind = "inspection", job = Nothing }
         in
         if List.any (\f -> isPdf f.file && f.pages == 0) selected then
             ( next, inspectNext next )
 
         else
             commitFiles next
+
+
+{-| After a file is removed, focus moves to the next row (whose last action is
+Remove), else the previous row, else Add files.
+-}
+removalFocus : Int -> List Selected -> String
+removalFocus id files =
+    let
+        ids =
+            List.map .id files
+
+        position =
+            ids |> List.indexedMap Tuple.pair |> List.filter (\( _, n ) -> n == id) |> List.head |> Maybe.map Tuple.first |> Maybe.withDefault -1
+
+        neighbour =
+            case List.drop (position + 1) ids |> List.head of
+                Just next ->
+                    Just next
+
+                Nothing ->
+                    List.drop (position - 1) ids
+                        |> List.head
+                        |> Maybe.andThen
+                            (\previous ->
+                                if position > 0 then
+                                    Just previous
+
+                                else
+                                    Nothing
+                            )
+    in
+    neighbour |> Maybe.map (\n -> "file-queue-item-" ++ String.fromInt n) |> Maybe.withDefault "add-files"
 
 
 commitFiles : Model -> ( Model, Cmd Msg )
@@ -287,11 +416,7 @@ commitFiles m =
     , Cmd.batch
         [ cmd
         , bridge "clearPageThumbnails" []
-        , if m.pageSourceOwned then
-            Maybe.map (\id -> delete ("gang-up/sources/" ++ id)) m.pageSource |> Maybe.withDefault Cmd.none
-
-          else
-            Cmd.none
+        , deleteOwnedPageSource m
         ]
     )
 
@@ -310,7 +435,7 @@ commitNewFiles m =
                 Maybe.withDefault Impose (List.head available)
 
         next =
-            { m | files = m.pending, pending = [], busy = False, phase = "", error = "", operation = op, pageOrder = [], pageSource = Nothing, pageThumbnails = Dict.empty, pageOrganizer = False, pageSourceOwned = False, pageLoading = False, sizeInput = Nothing, sizeNotice = "", pageToken = m.pageToken + 1 }
+            { m | files = m.pending, pending = [], busy = False, phase = "", error = "", operation = op, pageOrder = [], pageSource = Nothing, pageThumbnails = Dict.empty, pageOrganizer = False, pageSourceOwned = False, pageLoading = False, sizeNotice = "", pageToken = m.pageToken + 1 }
     in
     if op == Impose then
         prepare
@@ -333,7 +458,7 @@ commitNewFiles m =
             , layoutReady = False
             , pageSource = Nothing
           }
-        , Cmd.batch [ Maybe.map (.sourceId >> (\id -> delete ("gang-up/sources/" ++ id))) m.source |> Maybe.withDefault Cmd.none, bridge "clearPreviews" [] ]
+        , Cmd.batch [ deleteSourceOf m.source, bridge "clearPreviews" [] ]
         )
 
 
@@ -371,7 +496,7 @@ schedule : Model -> ( Model, Cmd Msg )
 schedule m =
     let
         next =
-            { m | revision = m.revision + 1, layoutReady = False, error = "", previewError = "", previewLoading = False, previewToken = m.previewToken + 1 }
+            { m | revision = m.revision + 1, layoutReady = False, layoutError = "", error = "", previewError = "", previewLoading = False, previewToken = m.previewToken + 1 }
     in
     ( next, Cmd.batch [ Http.cancel "layout", bridge "cancelPreview" [], Process.sleep 180 |> Task.perform (\_ -> LayoutDue next.revision) ] )
 
@@ -420,53 +545,27 @@ preview m =
 
 validSetup : Model -> Bool
 validSetup m =
-    m.chosenWidth && m.chosenHeight && Dict.isEmpty (Dict.filter (\k value -> String.startsWith "invalid:" k && value /= "") m.drafts) && Dict.isEmpty (Dict.filter (\_ s -> Result.toMaybe (V.whole 0 10000 s) == Nothing) m.quantityDrafts) && m.request.quantityRequested > 0 && m.request.quantityRequested <= 10000
+    m.chosenWidth && m.chosenHeight && Dict.isEmpty (Dict.filter (\k value -> String.startsWith "invalid:" k && value /= "") m.drafts) && quantitiesValid m
 
 
-setNumber : String -> String -> Model -> ( Model, Cmd Msg )
-setNumber key draft m =
+{-| A numeric setup field: its accepted range and how a parsed value changes
+the layout request.
+-}
+type alias NumberField =
+    { parse : String -> Result String Float, apply : Float -> A.LayoutRequest }
+
+
+numberField : String -> A.LayoutRequest -> Maybe NumberField
+numberField key r =
     let
-        wholeKeys =
-            [ "rows", "columns", "copies" ]
+        decimal low high apply =
+            Just { parse = V.number low high, apply = apply }
 
-        low =
-            if List.member key [ "copies", "crop-x", "crop-y" ] || String.startsWith "margin-" key || String.startsWith "gutter-" key then
-                0
-
-            else if key == "rows" || key == "columns" then
-                1
-
-            else if String.startsWith "finished-" key || String.startsWith "artwork-" key || String.startsWith "sheet-" key then
-                0.01
-
-            else
-                0.001
-
-        high =
-            if key == "copies" then
-                10000
-
-            else if List.member key [ "crop-x", "crop-y", "source-bleed", "created-bleed" ] then
-                1
-
-            else
-                100
-
-        parsed =
-            if List.member key wholeKeys then
-                V.whole (round low) (round high) draft |> Result.map toFloat
-
-            else
-                V.number low high draft
-
-        drafts =
-            Dict.insert key draft m.drafts
-
-        r =
-            m.request
+        wholeNumber low high apply =
+            Just { parse = V.whole low high >> Result.map toFloat, apply = apply }
 
         cut =
-            Maybe.withDefault r.finishedCutSize m.sizeInput
+            r.finishedCutSize
 
         sheet =
             r.parentSheetSize
@@ -477,108 +576,97 @@ setNumber key draft m =
         manual =
             Maybe.withDefault { rows = 1, columns = 1, rotationDegrees = 0, margins = Nothing } r.manual
 
-        fit =
-            effectiveFit m
+        margins =
+            Maybe.withDefault { top = 0, right = 0, bottom = 0, left = 0 } manual.margins
 
-        pos =
-            fit.position
-
-        change n =
-            case key of
-                "finished-width" ->
-                    { r | finishedCutSize = { cut | width = n }, finishedSizeMode = A.FinishedSizeModeCommon }
-
-                "finished-height" ->
-                    { r | finishedCutSize = { cut | height = n }, finishedSizeMode = A.FinishedSizeModeCommon }
-
-                "artwork-width" ->
-                    overrideSize m { width = n, height = (effectiveSize m).height }
-
-                "artwork-height" ->
-                    overrideSize m { width = (effectiveSize m).width, height = n }
-
-                "sheet-width" ->
-                    { r | parentSheetSize = { sheet | width = n } }
-
-                "sheet-height" ->
-                    { r | parentSheetSize = { sheet | height = n } }
-
-                "gutter-horizontal" ->
-                    { r | gutter = { gutter | horizontal = n } }
-
-                "gutter-vertical" ->
-                    { r | gutter = { gutter | vertical = n } }
-
-                "created-bleed" ->
-                    { r | createdBleedAmount = n }
-
-                "source-bleed" ->
-                    { r | sourceBleedOverride = Just n }
-
-                "rows" ->
-                    { r | manual = Just { manual | rows = round n } }
-
-                "columns" ->
-                    { r | manual = Just { manual | columns = round n } }
-
-                "copies" ->
-                    withQuantities (List.repeat (List.length (I.quantities r)) (round n)) r
-
-                "crop-x" ->
-                    overrideFit m { fit | position = { pos | x = n } }
-
-                "crop-y" ->
-                    overrideFit m { fit | position = { pos | y = n } }
-
-                _ ->
-                    let
-                        margins =
-                            Maybe.withDefault { top = 0, right = 0, bottom = 0, left = 0 } manual.margins
-
-                        nextMargins =
-                            case key of
-                                "margin-top" ->
-                                    { margins | top = n }
-
-                                "margin-right" ->
-                                    { margins | right = n }
-
-                                "margin-bottom" ->
-                                    { margins | bottom = n }
-
-                                _ ->
-                                    { margins | left = n }
-                    in
-                    { r | manual = Just { manual | margins = Just nextMargins } }
+        withMargins next =
+            { r | manual = Just { manual | margins = Just next } }
     in
-    case parsed of
-        Err issue ->
-            ( { m | drafts = Dict.insert ("invalid:" ++ key) issue drafts, revision = m.revision + 1, previewToken = m.previewToken + 1, previewLoading = False, layoutReady = False }, Cmd.batch [ Http.cancel "layout", bridge "cancelPreview" [] ] )
+    case key of
+        "finished-width" ->
+            decimal 0.01 100 (\n -> { r | finishedCutSize = { cut | width = n }, finishedSizeMode = A.FinishedSizeModeCommon })
 
-        Ok n ->
+        "finished-height" ->
+            decimal 0.01 100 (\n -> { r | finishedCutSize = { cut | height = n }, finishedSizeMode = A.FinishedSizeModeCommon })
+
+        "sheet-width" ->
+            decimal 0.01 100 (\n -> { r | parentSheetSize = { sheet | width = n } })
+
+        "sheet-height" ->
+            decimal 0.01 100 (\n -> { r | parentSheetSize = { sheet | height = n } })
+
+        "gutter-horizontal" ->
+            decimal 0 100 (\n -> { r | gutter = { gutter | horizontal = n } })
+
+        "gutter-vertical" ->
+            decimal 0 100 (\n -> { r | gutter = { gutter | vertical = n } })
+
+        "margin-top" ->
+            decimal 0 100 (\n -> withMargins { margins | top = n })
+
+        "margin-right" ->
+            decimal 0 100 (\n -> withMargins { margins | right = n })
+
+        "margin-bottom" ->
+            decimal 0 100 (\n -> withMargins { margins | bottom = n })
+
+        "margin-left" ->
+            decimal 0 100 (\n -> withMargins { margins | left = n })
+
+        "created-bleed" ->
+            decimal 0.001 1 (\n -> { r | createdBleedAmount = n })
+
+        "source-bleed" ->
+            decimal 0.001 1 (\n -> { r | sourceBleedOverride = Just n })
+
+        "rows" ->
+            wholeNumber 1 100 (\n -> { r | manual = Just { manual | rows = round n } })
+
+        "columns" ->
+            wholeNumber 1 100 (\n -> { r | manual = Just { manual | columns = round n } })
+
+        "copies" ->
+            wholeNumber 1 10000 (\n -> withQuantities (List.repeat (List.length (I.quantities r)) (round n)) r)
+
+        _ ->
+            Nothing
+
+
+{-| Unknown keys are ignored, so a misspelled field cannot change another
+setting.
+-}
+setNumber : String -> String -> Model -> ( Model, Cmd Msg )
+setNumber key draft m =
+    case numberField key m.request of
+        Nothing ->
+            ( m, Cmd.none )
+
+        Just spec ->
             let
-                changed =
-                    change n
+                drafts =
+                    Dict.insert key draft m.drafts
+
+                finished =
+                    List.member key [ "finished-width", "finished-height" ]
             in
-            schedule
-                { m
-                    | request = changed
-                    , sizeInput =
-                        if List.member key [ "finished-width", "finished-height" ] then
-                            Just changed.finishedCutSize
+            case spec.parse draft of
+                Err issue ->
+                    invalidateLayout { m | drafts = Dict.insert ("invalid:" ++ key) issue drafts }
 
-                        else
-                            m.sizeInput
-                    , sizeNotice =
-                        if List.member key [ "finished-width", "finished-height" ] then
-                            ""
+                Ok n ->
+                    schedule
+                        { m
+                            | request = spec.apply n
+                            , sizeNotice =
+                                if finished then
+                                    ""
 
-                        else
-                            m.sizeNotice
-                    , drafts = Dict.remove ("invalid:" ++ key) drafts
-                    , chosenWidth = m.chosenWidth || key == "finished-width"
-                    , chosenHeight = m.chosenHeight || key == "finished-height"
-                }
+                                else
+                                    m.sizeNotice
+                            , drafts = Dict.remove ("invalid:" ++ key) drafts
+                            , chosenWidth = m.chosenWidth || key == "finished-width"
+                            , chosenHeight = m.chosenHeight || key == "finished-height"
+                        }
 
 
 withQuantities : List Int -> A.LayoutRequest -> A.LayoutRequest
@@ -586,35 +674,9 @@ withQuantities qs r =
     { r | impressionQuantities = Just qs, quantityRequested = List.sum qs }
 
 
-effectiveFit : Model -> A.ArtworkFit
-effectiveFit m =
-    List.filter (\p -> p.pageNumber == m.selectedPage) m.request.pageOverrides
-        |> List.head
-        |> Maybe.andThen .artworkFit
-        |> (\own ->
-                if m.perArtwork then
-                    own
-
-                else
-                    Nothing
-           )
-        |> (\own ->
-                case own of
-                    Just fit ->
-                        fit
-
-                    Nothing ->
-                        Maybe.withDefault { mode = A.ArtworkFitModeContain, position = { x = 0.5, y = 0.5 } } m.request.artworkFit
-           )
-
-
-effectiveSize : Model -> A.SizeInches
-effectiveSize m =
-    if m.perArtwork then
-        List.filter (\p -> p.pageNumber == m.selectedPage) m.request.pageOverrides |> List.head |> Maybe.andThen .finishedCutSize |> Maybe.withDefault m.request.finishedCutSize
-
-    else
-        m.request.finishedCutSize
+currentFit : Model -> A.ArtworkFit
+currentFit m =
+    Maybe.withDefault { mode = A.ArtworkFitModeContain, position = { x = 0.5, y = 0.5 } } m.request.artworkFit
 
 
 updateOverride : Model -> (A.PageOverride -> A.PageOverride) -> A.LayoutRequest
@@ -629,26 +691,68 @@ updateOverride m change =
     { r | pageOverrides = List.filter (\p -> p.pageNumber /= m.selectedPage) r.pageOverrides ++ [ change old ] }
 
 
-overrideSize : Model -> A.SizeInches -> A.LayoutRequest
-overrideSize m size =
-    updateOverride m (\p -> { p | finishedCutSize = Just size })
-
-
-overrideFit : Model -> A.ArtworkFit -> A.LayoutRequest
-overrideFit m fit =
-    if m.perArtwork then
-        updateOverride m (\p -> { p | artworkFit = Just fit })
-
-    else
-        let
-            r =
-                m.request
-        in
-        { r | artworkFit = Just fit }
-
-
 update : Msg -> Model -> ( Model, Cmd Msg )
 update msg before =
+    let
+        ( next, cmd ) =
+            updateTool msg before
+    in
+    if before.busy && not next.busy then
+        -- Busy controls are natively disabled, so a focused control loses focus
+        -- when work starts. Return it to a rendered control when work ends.
+        ( { next | focusAfter = "" }, Cmd.batch [ cmd, focusCommand "restoreFocus" (focusTarget before next) ] )
+
+    else
+        ( next, cmd )
+
+
+{-| Where keyboard focus belongs after work ends, if the focused control
+disappeared or was disabled while busy.
+-}
+focusTarget : Model -> Model -> String
+focusTarget before m =
+    if m.focusAfter /= "" then
+        m.focusAfter
+
+    else if List.isEmpty m.files then
+        "browse-files"
+
+    else if m.pageOrganizer then
+        "page-organizer-title"
+
+    else
+        case m.operation of
+            Impose ->
+                if m.source == Nothing then
+                    if m.error /= "" && m.retryKind == "" then
+                        "choose-different-files"
+
+                    else
+                        "retry-preparation"
+
+                else if before.jobKind == "export" && m.step == 2 then
+                    "download-imposed-pdf"
+
+                else
+                    "setup-tab-" ++ String.fromInt m.step
+
+            YardSign ->
+                if before.jobKind == "export" then
+                    "yard-download"
+
+                else
+                    "replace-pdf"
+
+            _ ->
+                if before.jobKind == "export" then
+                    "export-submit"
+
+                else
+                    "add-files"
+
+
+updateTool : Msg -> Model -> ( Model, Cmd Msg )
+updateTool msg before =
     let
         ( after, cmd ) =
             updateWorkflow msg before
@@ -730,7 +834,7 @@ syncYardProof msg before after =
           }
         , Cmd.batch
             [ bridge "resetYardProof" []
-            , Maybe.map (\id -> delete ("gang-up/sources/" ++ id)) old.source |> Maybe.withDefault Cmd.none
+            , Maybe.map deleteSource old.source |> Maybe.withDefault Cmd.none
             , file after |> Maybe.map (\f -> request "POST" "api/yard-sign/sources" (Http.multipartBody [ Http.filePart "file" f.file ]) (jsonExpect (YardSource token) (D.field "sourceId" D.string)) Nothing) |> Maybe.withDefault Cmd.none
             ]
         )
@@ -833,7 +937,7 @@ notify msg before next =
     in
     case changed of
         Just ( kind, message ) ->
-            ( { next | toast = Just { id = next.nextToastId, message = message, kind = kind }, nextToastId = next.nextToastId + 1 }
+            ( { next | toast = Just { id = next.nextToastId, message = message, kind = kind, retry = kind /= "notice" && next.retryKind /= "" }, nextToastId = next.nextToastId + 1 }
             , if kind == "notice" then
                 Process.sleep 6000 |> Task.perform (\_ -> DismissToast next.nextToastId)
 
@@ -890,7 +994,7 @@ updateInternal msg m =
                 ( m, Cmd.none )
 
         Discarded id result ->
-            ( m, Cmd.batch [ delete ("jobs/" ++ id), Result.toMaybe result |> Maybe.map (.sourceId >> (\sourceId -> delete ("gang-up/sources/" ++ sourceId))) |> Maybe.withDefault Cmd.none ] )
+            ( m, Cmd.batch [ deleteJob id, deleteSourceOf (Result.toMaybe result) ] )
 
         NoOp ->
             ( m, Cmd.none )
@@ -1052,7 +1156,7 @@ updateInternal msg m =
                     m.yardProof
             in
             if m.operation /= YardSign || proof.session /= session then
-                ( m, Result.toMaybe result |> Maybe.map (\id -> delete ("gang-up/sources/" ++ id)) |> Maybe.withDefault Cmd.none )
+                ( m, Result.toMaybe result |> Maybe.map deleteSource |> Maybe.withDefault Cmd.none )
 
             else
                 case result of
@@ -1060,36 +1164,36 @@ updateInternal msg m =
                         ( { m | yardProof = { proof | source = Just id } }, bridge "yardSource" [ ( "id", E.string id ) ] )
 
                     Err err ->
-                        ( { m | yardProof = { proof | error = httpError err } }, Cmd.none )
+                        ( { m | yardProof = { proof | error = Failure.withFile (singleFileName m.files) err } }, Cmd.none )
 
         WorkspacePrepared epoch result ->
             case result of
                 Ok ( id, count ) ->
                     if epoch /= m.epoch || not m.pageOrganizer then
-                        ( m, delete ("gang-up/sources/" ++ id) )
+                        ( m, deleteSource id )
 
                     else if count /= O.count m then
-                        ( { m | busy = False, pageError = "The page count changed. Replace the files and try again." }, delete ("gang-up/sources/" ++ id) )
+                        ( { m | busy = False, pageError = "The page count changed. Replace the files and try again." }, deleteSource id )
 
                     else
                         let
                             ( next, cmd ) =
                                 pageThumbnails { m | pageSource = Just id, pageSourceOwned = True, pageSourceOrder = O.identity m, busy = False, phase = "", job = Nothing, error = "" }
                         in
-                        ( next, Cmd.batch [ cmd, Maybe.map (\job -> delete ("jobs/" ++ job)) m.job |> Maybe.withDefault Cmd.none ] )
+                        ( next, Cmd.batch [ cmd, deleteJobOf m.job ] )
 
                 Err err ->
                     if epoch /= m.epoch then
                         ( m, Cmd.none )
 
                     else
-                        ( { m | busy = False, pageLoading = False, pageError = httpError err }, Cmd.none )
+                        ( { m | busy = False, pageLoading = False, pageError = Failure.message err }, Cmd.none )
 
         OrderedSource epoch result ->
             case result of
                 Ok source ->
                     if epoch /= m.epoch then
-                        ( m, delete ("gang-up/sources/" ++ source.sourceId) )
+                        ( m, deleteSource source.sourceId )
 
                     else
                         let
@@ -1099,17 +1203,17 @@ updateInternal msg m =
                             ( next, cmd ) =
                                 schedule { m | source = Just source, request = r, pageOrder = m.pageDraft, autoFinishedSize = False, pageOrganizer = False, pageSource = Nothing, pageThumbnails = Dict.empty, busy = False, job = Nothing, phase = "", selectedPage = 1, selectedImpression = Nothing, sheet = 0, back = False, quantityDrafts = Dict.empty, repeatSingle = [], repeatDouble = [], notice = "Page order updated for all tools.", retryKind = "" }
                         in
-                        ( next, Cmd.batch [ cmd, bridge "clearPageThumbnails" [], bridge "focus" [ ( "id", E.string "organize-toolbar" ) ], bridge "source" [ ( "id", E.string source.sourceId ) ], Maybe.map (.sourceId >> (\id -> delete ("gang-up/sources/" ++ id))) m.source |> Maybe.withDefault Cmd.none ] )
+                        ( next, Cmd.batch [ cmd, bridge "clearPageThumbnails" [], bridge "focus" [ ( "id", E.string "organize-toolbar" ) ], bridge "source" [ ( "id", E.string source.sourceId ) ], deleteSourceOf m.source ] )
 
                 Err err ->
                     if epoch /= m.epoch then
                         ( m, Cmd.none )
 
                     else
-                        ( { m | busy = False, pageError = httpError err, phase = "" }, Cmd.none )
+                        ( { m | busy = False, pageError = Failure.message err, phase = "" }, Cmd.none )
 
         WorkspaceDiscarded id result ->
-            ( m, Cmd.batch [ delete ("jobs/" ++ id), Result.toMaybe result |> Maybe.map (\source -> delete ("gang-up/sources/" ++ source)) |> Maybe.withDefault Cmd.none ] )
+            ( m, Cmd.batch [ deleteJob id, Result.toMaybe result |> Maybe.map deleteSource |> Maybe.withDefault Cmd.none ] )
 
         SetWorkspaceMenu open ->
             ( { m | workspaceMenu = open }, Cmd.none )
@@ -1155,7 +1259,7 @@ updateInternal msg m =
             else
                 case result of
                     Err err ->
-                        ( { m | busy = False, error = httpError err, phase = "" }, Cmd.none )
+                        ( failed "inspection" (fileName m id) err { m | busy = False, phase = "" }, Cmd.none )
 
                     Ok count ->
                         let
@@ -1191,7 +1295,18 @@ updateInternal msg m =
                 updateWorkflow Clear m
 
             else
-                commitFiles { m | pending = files, attempted = files }
+                let
+                    neighbour =
+                        removalFocus id m.files
+
+                    ( next, cmd ) =
+                        commitFiles { m | pending = files, attempted = files }
+                in
+                if next.busy then
+                    ( { next | focusAfter = neighbour }, cmd )
+
+                else
+                    ( next, Cmd.batch [ cmd, focusCommand "focus" neighbour ] )
 
         Reordered change ->
             if m.busy then
@@ -1257,7 +1372,7 @@ updateInternal msg m =
                                 [ Http.cancel "layout"
                                 , bridge "clearPreviews" []
                                 , bridge "clearPageThumbnails" []
-                                , Maybe.map (.sourceId >> (\id -> delete ("gang-up/sources/" ++ id))) m.source |> Maybe.withDefault Cmd.none
+                                , deleteSourceOf m.source
                                 ]
                             )
                 in
@@ -1294,16 +1409,7 @@ updateInternal msg m =
             if m.operation == Impose && page >= 1 && page <= Maybe.withDefault 0 m.request.sourcePageCount then
                 let
                     next =
-                        { m
-                            | selectedPage = page
-                            , selectedImpression = Just index
-                            , drafts =
-                                if page == m.selectedPage then
-                                    m.drafts
-
-                                else
-                                    artworkDrafts m.drafts
-                        }
+                        { m | selectedPage = page, selectedImpression = Just index }
 
                     missingPair =
                         case ( m.layout, m.display ) of
@@ -1335,34 +1441,6 @@ updateInternal msg m =
                 in
                 ( next, Cmd.batch [ cmd, bridge "closeArtworkMenu" [] ] )
 
-        RotateAllArtwork rotation ->
-            if m.busy || m.operation /= Impose || Maybe.withDefault 0 m.request.sourcePageCount < 1 || not (List.member rotation [ 0, 90, 180, 270 ]) then
-                ( m, Cmd.none )
-
-            else
-                let
-                    r =
-                        m.request
-
-                    overrides =
-                        Dict.fromList (List.map (\p -> ( p.pageNumber, p )) r.pageOverrides)
-
-                    rotate page =
-                        let
-                            old =
-                                Dict.get page overrides |> Maybe.withDefault { pageNumber = page, rotationDegrees = 0, finishedCutSize = Nothing, artworkFit = Nothing }
-                        in
-                        { old | rotationDegrees = rotation }
-                in
-                schedule { m | request = { r | pageOverrides = List.map rotate (List.range 1 (Maybe.withDefault 0 r.sourcePageCount)) } }
-
-        CropAnchor x y ->
-            let
-                fit =
-                    effectiveFit m
-            in
-            schedule { m | request = overrideFit m { fit | position = { x = x, y = y } }, drafts = Dict.remove "crop-x" (Dict.remove "crop-y" m.drafts) }
-
         Quantity index value ->
             let
                 drafts =
@@ -1380,7 +1458,7 @@ updateInternal msg m =
                             )
             in
             if Result.toMaybe (V.whole 0 10000 value) == Nothing then
-                ( { m | quantityDrafts = drafts, layoutReady = False, revision = m.revision + 1, previewToken = m.previewToken + 1, previewLoading = False }, Cmd.batch [ Http.cancel "layout", bridge "cancelPreview" [] ] )
+                invalidateLayout { m | quantityDrafts = drafts }
 
             else
                 schedule { m | quantityDrafts = drafts, request = withQuantities qs m.request }
@@ -1405,6 +1483,7 @@ updateInternal msg m =
         OpenDialog name ->
             ( { m
                 | dialog = name
+                , rangeChecked = False
                 , rangeDraft =
                     if name == "range" then
                         (if m.operation == Split then
@@ -1423,12 +1502,28 @@ updateInternal msg m =
 
                     else
                         m.rangeDraft
+                , quantitySnapshot =
+                    if name == "quantities" then
+                        Just { impressionQuantities = m.request.impressionQuantities, quantityRequested = m.request.quantityRequested, drafts = m.quantityDrafts }
+
+                    else
+                        Nothing
               }
             , bridge "dialog" [ ( "id", E.string "workspace-dialog" ) ]
             )
 
+        CheckRange ->
+            ( { m | rangeChecked = True }, Cmd.none )
+
         CloseDialog ->
-            ( { m | dialog = "" }, bridge "closeDialog" [] )
+            dismissDialog m
+
+        DoneDialog ->
+            if m.dialog == "quantities" && not (Dict.isEmpty (Dict.filter (\_ v -> Result.toMaybe (V.whole 0 10000 v) == Nothing) m.quantityDrafts)) then
+                ( m, Cmd.none )
+
+            else
+                ( { m | dialog = "", quantitySnapshot = Nothing }, bridge "closeDialog" [] )
 
         ApplyDialog ->
             applyDialog m
@@ -1444,12 +1539,8 @@ updateInternal msg m =
                 , Http.cancel "layout"
                 , bridge "clearPreviews" []
                 , bridge "clearPageThumbnails" []
-                , if m.pageSourceOwned then
-                    Maybe.map (\id -> delete ("gang-up/sources/" ++ id)) m.pageSource |> Maybe.withDefault Cmd.none
-
-                  else
-                    Cmd.none
-                , Maybe.map (.sourceId >> (\id -> delete ("gang-up/sources/" ++ id))) m.source |> Maybe.withDefault Cmd.none
+                , deleteOwnedPageSource m
+                , deleteSourceOf m.source
                 ]
             )
 
@@ -1458,7 +1549,35 @@ updateInternal msg m =
                 ( m, Cmd.none )
 
             else
-                ( { m | epoch = m.epoch + 1, revision = m.revision + 1, previewToken = m.previewToken + 1, previewLoading = False, pageToken = m.pageToken + 1, pageLoading = False, busy = False, job = Nothing, phase = "", notice = "Cancelled. Your files and settings are retained." }, Cmd.batch [ Http.cancel "inspection", Http.cancel "job-upload", Http.cancel "layout", bridge "cancelPreview" [], Maybe.map (discardJob m.jobKind) m.job |> Maybe.withDefault Cmd.none ] )
+                let
+                    firstCheck =
+                        List.isEmpty m.files
+                in
+                ( { m
+                    | epoch = m.epoch + 1
+                    , revision = m.revision + 1
+                    , previewToken = m.previewToken + 1
+                    , previewLoading = False
+                    , pageToken = m.pageToken + 1
+                    , pageLoading = False
+                    , busy = False
+                    , job = Nothing
+                    , phase = ""
+                    , notice =
+                        if firstCheck then
+                            "Cancelled."
+
+                        else
+                            "Cancelled. Your files and settings are retained."
+                    , retryKind =
+                        if firstCheck then
+                            ""
+
+                        else
+                            m.retryKind
+                  }
+                , Cmd.batch [ Http.cancel "inspection", Http.cancel "job-upload", Http.cancel "layout", bridge "cancelPreview" [], Maybe.map (discardJob m.jobKind) m.job |> Maybe.withDefault Cmd.none ]
+                )
 
         Retry ->
             if m.retryKind == "rename" then
@@ -1473,7 +1592,7 @@ updateInternal msg m =
             else if m.retryKind == "inspection" then
                 let
                     next =
-                        { m | pending = m.attempted, epoch = m.epoch + 1, busy = True, progress = 0, phase = "Checking PDFs", error = "" }
+                        { m | pending = m.attempted, epoch = m.epoch + 1, busy = True, progress = 0, phase = "Checking PDFs", jobKind = "inspection", error = "" }
                 in
                 if List.any (\f -> isPdf f.file && f.pages == 0) next.pending then
                     ( next, inspectNext next )
@@ -1490,14 +1609,21 @@ updateInternal msg m =
             else if m.retryKind == "prepare" then
                 prepare m
 
-            else if m.previewError /= "" then
+            else if m.retryKind == "preview" then
                 preview m
 
-            else if m.operation == Impose && not m.layoutReady then
+            else if m.retryKind == "layout" then
                 schedule m
 
-            else
+            else if m.retryKind == "export" then
                 submit m
+
+            else if m.operation == Impose && m.source == Nothing && not m.busy && not (List.isEmpty m.files) then
+                -- The Retry preparation action in an unprepared Impose workspace.
+                prepare m
+
+            else
+                ( m, Cmd.none )
 
         RetryPreview ->
             if m.busy then
@@ -1550,7 +1676,7 @@ updateInternal msg m =
                         ( { m | busy = False, sending = False, phase = "", delivery = "Sent to VersaWorks: " ++ filename }, Cmd.none )
 
                     Err _ ->
-                        ( { m | busy = False, sending = False, phase = "", connector = Unavailable "Check the local connector.", delivery = "Delivery not confirmed. Check the VersaWorks queue before sending again." }, Cmd.none )
+                        ( { m | busy = False, sending = False, phase = "", connector = Unavailable "VersaWorks didn't confirm the job. Check its queue, then retry detection.", delivery = "Delivery not confirmed. Check the VersaWorks queue before sending again." }, Cmd.none )
 
         YardExported epoch destination name result ->
             if epoch /= m.epoch || not m.busy || m.sending || m.operation /= YardSign then
@@ -1560,10 +1686,10 @@ updateInternal msg m =
                 case result of
                     Err e ->
                         if destination == VersaWorks then
-                            ( { m | busy = False, phase = "", delivery = "PDF export failed. Nothing was sent. " ++ httpError e }, Cmd.none )
+                            ( { m | busy = False, phase = "", delivery = "PDF export failed. Nothing was sent. " ++ Failure.withFile (singleFileName m.files) e }, Cmd.none )
 
                         else
-                            ( { m | busy = False, phase = "", error = httpError e }, Cmd.none )
+                            ( failed "export" (singleFileName m.files) e { m | busy = False, phase = "" }, Cmd.none )
 
                     Ok bytes ->
                         if destination == VersaWorks then
@@ -1586,7 +1712,7 @@ updateInternal msg m =
 
                 Err err ->
                     if epoch == m.epoch then
-                        ( { m | busy = False, error = httpError err, phase = "" }, Cmd.none )
+                        ( failed m.retryKind (singleFileName (jobFiles m)) err { m | busy = False, phase = "" }, Cmd.none )
 
                     else
                         ( m, Cmd.none )
@@ -1605,7 +1731,7 @@ updateInternal msg m =
             else
                 case result of
                     Err err ->
-                        ( { m | busy = False, error = httpError err, job = Nothing }, delete ("jobs/" ++ id) )
+                        ( failed m.retryKind Nothing err { m | busy = False, job = Nothing }, deleteJob id )
 
                     Ok raw ->
                         let
@@ -1627,19 +1753,22 @@ updateInternal msg m =
                         else if status.state == "error" then
                             ( { m
                                 | busy = False
-                                , error =
-                                    if status.error == "" then
-                                        "The job failed. Retry with your retained files and settings."
+                                , error = Failure.job status.error
+                                , retryKind =
+                                    -- A job that explains its failure failed on the input; an
+                                    -- unexplained failure may succeed when repeated.
+                                    if String.trim status.error == "" then
+                                        m.retryKind
 
                                     else
-                                        status.error
+                                        ""
                                 , job = Nothing
                               }
-                            , delete ("jobs/" ++ id)
+                            , deleteJob id
                             )
 
                         else if not (List.member status.state [ "queued", "running" ]) then
-                            ( { m | busy = False, error = "The server returned an invalid job status. Retry the job.", job = Nothing }, delete ("jobs/" ++ id) )
+                            ( failed m.retryKind Nothing Failure.Unreadable { m | busy = False, job = Nothing }, deleteJob id )
 
                         else
                             ( { m | progress = status.percent, phase = status.stage }, Process.sleep 300 |> Task.perform (\_ -> Poll epoch id) )
@@ -1648,7 +1777,7 @@ updateInternal msg m =
             case result of
                 Ok source ->
                     if epoch /= m.epoch then
-                        ( m, delete ("gang-up/sources/" ++ source.sourceId) )
+                        ( m, deleteSource source.sourceId )
 
                     else
                         let
@@ -1701,38 +1830,42 @@ updateInternal msg m =
                                     , busy = False
                                     , error = ""
                                     , job = Nothing
-                                    , sizeInput = Nothing
                                     , selectedPage = 1
                                     , selectedImpression = Nothing
                                     , sheet = 0
                                     , back = False
                                     , quantityDrafts = Dict.empty
-                                    , perArtwork = False
-                                    , drafts = artworkDrafts m.drafts
                                 }
 
                             ( scheduled, cmd ) =
                                 schedule next
                         in
-                        ( scheduled, Cmd.batch [ cmd, bridge "source" [ ( "id", E.string source.sourceId ) ], Maybe.map (\id -> delete ("jobs/" ++ id)) m.job |> Maybe.withDefault Cmd.none, Maybe.map (.sourceId >> (\id -> delete ("gang-up/sources/" ++ id))) m.source |> Maybe.withDefault Cmd.none ] )
+                        ( scheduled, Cmd.batch [ cmd, bridge "source" [ ( "id", E.string source.sourceId ) ], deleteJobOf m.job, deleteSourceOf m.source ] )
 
                 Err err ->
                     if epoch == m.epoch then
-                        ( { m | busy = False, error = httpError err }, Cmd.none )
+                        ( failed "prepare" Nothing err { m | busy = False }, Cmd.none )
 
                     else
                         ( m, Cmd.none )
 
         LayoutDue revision ->
-            if revision /= m.revision || m.operation /= Impose || m.source == Nothing || not (Dict.isEmpty (Dict.filter (\key _ -> String.startsWith "invalid:" key) m.drafts)) then
+            if revision /= m.revision || m.operation /= Impose || m.source == Nothing || not (Dict.isEmpty (Dict.filter (\key _ -> String.startsWith "invalid:" key) m.drafts)) || not (quantitiesValid m) then
                 ( m, Cmd.none )
 
             else
                 let
                     sized =
-                        smartSize m
+                        automaticSize m
                 in
-                ( sized, request "POST" "gang-up/layout" (Http.jsonBody (A.layoutRequestEncoder sized.request)) (jsonExpect (LaidOut revision) A.layoutResultDecoder) (Just "layout") )
+                case sizeOverflow sized of
+                    Just reason ->
+                        -- A chosen size larger than the sheet is kept as entered;
+                        -- the Size panel and summary explain it instead of a layout.
+                        ( { sized | layoutError = reason }, Cmd.none )
+
+                    Nothing ->
+                        ( sized, request "POST" "gang-up/layout" (Http.jsonBody (A.layoutRequestEncoder sized.request)) (jsonExpect (LaidOut revision) A.layoutResultDecoder) (Just "layout") )
 
         LaidOut revision result ->
             if revision /= m.revision || m.operation /= Impose then
@@ -1741,10 +1874,20 @@ updateInternal msg m =
             else
                 case result of
                     Err err ->
-                        ( { m | error = httpError err, layoutReady = False, retryKind = "layout" }, Cmd.none )
+                        case sizeOverflow m of
+                            Just reason ->
+                                -- The Size panel and summary already explain this rejection.
+                                ( { m | layoutReady = False, layoutError = reason }, Cmd.none )
+
+                            Nothing ->
+                                let
+                                    reported =
+                                        failed "layout" Nothing err m
+                                in
+                                ( { reported | layoutReady = False, layoutError = "The print layout could not be prepared. " ++ reported.error }, Cmd.none )
 
                     Ok layout ->
-                        preview { m | layout = Just layout, layoutReady = True, error = "", sheet = min m.sheet (max 0 (layout.sheetsRequired - 1)), retryKind = "" }
+                        preview { m | layout = Just layout, layoutReady = True, layoutError = "", error = "", sheet = min m.sheet (max 0 (layout.sheetsRequired - 1)), retryKind = "" }
 
         BrowserEvent event ->
             browserEvent event m
@@ -1767,7 +1910,7 @@ updateInternal msg m =
         Catalog name result ->
             case result of
                 Err err ->
-                    ( { m | error = httpError err, retryKind = "catalog:" ++ name }, Cmd.none )
+                    ( failed ("catalog:" ++ name) Nothing err m, Cmd.none )
 
                 Ok value ->
                     let
@@ -1786,8 +1929,8 @@ updateInternal msg m =
                         Ok next ->
                             ( next, Cmd.none )
 
-                        Err issue ->
-                            ( { m | error = "Could not read saved work: " ++ D.errorToString issue, retryKind = "catalog:" ++ name }, Cmd.none )
+                        Err _ ->
+                            ( { m | error = "Could not read saved work. Your files and settings are kept.", retryKind = "catalog:" ++ name }, Cmd.none )
 
         ApplyPreset id ->
             case List.filter (\p -> p.id == id) m.presets |> List.head of
@@ -1859,7 +2002,7 @@ updateInternal msg m =
                     schedule { m | request = I.bindSource source { r | sourceId = Nothing }, drafts = Dict.empty, quantityDrafts = Dict.empty, chosenWidth = True, chosenHeight = True, autoFinishedSize = False, sheet = 0 }
 
                 _ ->
-                    ( { m | error = "Choose artwork before restoring a saved setup." }, Cmd.none )
+                    ( problem "Choose artwork before restoring a saved setup." m, Cmd.none )
 
         Save kind ->
             if kind == "new-preset" then
@@ -1869,13 +2012,13 @@ updateInternal msg m =
                 case List.filter (\p -> Just p.id == m.editingPreset && not p.builtIn) m.presets |> List.head of
                     Just p ->
                         if String.trim m.savedName == "" then
-                            ( { m | error = "Enter a name before renaming the preset." }, Cmd.none )
+                            ( { m | nameError = "Enter a preset name." }, bridge "focus" [ ( "id", E.string "setup-name" ) ] )
 
                         else
                             ( { m | retryKind = "rename" }, request "PUT" ("gang-up/presets/" ++ p.id) (Http.jsonBody (A.presetInputEncoder { id = Just p.id, name = m.savedName, finishedCutSize = p.finishedCutSize, parentSheetSize = p.parentSheetSize, impositionMode = p.impositionMode, finishedSizeMode = p.finishedSizeMode, artworkFit = p.artworkFit, sourceBleedOverride = p.sourceBleedOverride, bleedHandling = p.bleedHandling, createdBleedAmount = p.createdBleedAmount, gutter = p.gutter, orientationPreference = p.orientationPreference, sides = p.sides, layoutPreference = p.layoutPreference, manual = p.manual, duplex = p.duplex, outputPreference = Just p.outputPreference })) (jsonExpect (Saved "presets") D.value) Nothing )
 
                     Nothing ->
-                        ( { m | error = "Choose a custom preset to rename." }, Cmd.none )
+                        ( problem "Choose a custom preset to rename." m, Cmd.none )
 
             else
                 save kind m
@@ -1889,29 +2032,60 @@ updateInternal msg m =
                     else
                         m.editingPreset
               }
-            , request "DELETE" ("gang-up/" ++ kind ++ "/" ++ id) Http.emptyBody (expect (\result -> Saved kind (Result.map (\_ -> E.null) result)) Ok) Nothing
+            , request "DELETE" ("gang-up/" ++ kind ++ "/" ++ id) Http.emptyBody (expect (\result -> Saved ("deleted:" ++ kind) (Result.map (\_ -> E.null) result)) Ok) Nothing
             )
 
-        Saved kind result ->
+        Saved action result ->
+            let
+                deleted =
+                    String.startsWith "deleted:" action
+
+                kind =
+                    if deleted then
+                        String.dropLeft 8 action
+
+                    else
+                        action
+
+                subject =
+                    if kind == "presets" then
+                        "Preset"
+
+                    else
+                        "Recent job"
+            in
             case result of
                 Err err ->
-                    ( { m
-                        | error = httpError err
-                        , retryKind =
-                            if String.startsWith "save:" m.retryKind || m.retryKind == "rename" then
-                                m.retryKind
+                    ( failed
+                        (if not deleted && (String.startsWith "save:" m.retryKind || m.retryKind == "rename") then
+                            m.retryKind
 
-                            else
-                                "catalog:" ++ kind
-                      }
+                         else
+                            "catalog:" ++ kind
+                        )
+                        Nothing
+                        err
+                        m
                     , Cmd.none
                     )
 
                 Ok value ->
                     ( { m
-                        | notice = "Saved work updated."
+                        | notice =
+                            if deleted then
+                                subject ++ " deleted."
+
+                            else if m.retryKind == "rename" then
+                                "Preset renamed."
+
+                            else if kind == "presets" && m.editingPreset /= Nothing then
+                                "Preset updated."
+
+                            else
+                                subject ++ " saved."
                         , error = ""
                         , retryKind = ""
+                        , nameError = ""
                         , editingPreset =
                             if kind == "presets" then
                                 D.decodeValue A.gangUpPresetDecoder value
@@ -1939,7 +2113,7 @@ field key value m =
             m.request
 
         fit =
-            effectiveFit m
+            currentFit m
 
         manual =
             Maybe.withDefault { rows = 1, columns = 1, rotationDegrees = 0, margins = Nothing } r.manual
@@ -2030,20 +2204,7 @@ field key value m =
             ( { m | bulkDraft = value }, Cmd.none )
 
         "name" ->
-            ( { m | savedName = value }, Cmd.none )
-
-        "artwork-rotation" ->
-            update
-                (if m.perArtwork then
-                    RotateArtwork m.selectedPage (String.toInt value |> Maybe.withDefault -1)
-
-                 else
-                    RotateAllArtwork (String.toInt value |> Maybe.withDefault -1)
-                )
-                m
-
-        "page" ->
-            preview { m | selectedPage = String.toInt value |> Maybe.withDefault 1, drafts = artworkDrafts m.drafts }
+            ( { m | savedName = value, nameError = "" }, Cmd.none )
 
         "sheet" ->
             let
@@ -2200,61 +2361,26 @@ field key value m =
                         }
                 }
 
-        "orientation" ->
-            schedule
-                { m
-                    | request =
-                        { r
-                            | manual =
-                                Maybe.map
-                                    (\v ->
-                                        { v
-                                            | rotationDegrees =
-                                                if value == "quarterTurn" then
-                                                    90
-
-                                                else
-                                                    0
-                                        }
-                                    )
-                                    r.manual
-                            , orientationPreference =
-                                case value of
-                                    "upright" ->
-                                        A.OrientationPreferenceUpright
-
-                                    "quarterTurn" ->
-                                        A.OrientationPreferenceQuarterTurn
-
-                                    "portrait" ->
-                                        A.OrientationPreferencePortrait
-
-                                    "landscape" ->
-                                        A.OrientationPreferenceLandscape
-
-                                    _ ->
-                                        A.OrientationPreferenceAuto
-                        }
-                }
-
         "fit" ->
             schedule
                 { m
                     | request =
-                        overrideFit m
-                            { fit
-                                | mode =
-                                    case value of
-                                        "cover" ->
-                                            A.ArtworkFitModeCover
+                        { r
+                            | artworkFit =
+                                Just
+                                    { fit
+                                        | mode =
+                                            case value of
+                                                "cover" ->
+                                                    A.ArtworkFitModeCover
 
-                                        "stretch" ->
-                                            A.ArtworkFitModeStretch
+                                                "stretch" ->
+                                                    A.ArtworkFitModeStretch
 
-                                        _ ->
-                                            A.ArtworkFitModeContain
-                            }
-                    , drafts = Dict.remove "crop-x" (Dict.remove "crop-y" m.drafts)
+                                                _ ->
+                                                    A.ArtworkFitModeContain
+                                    }
+                        }
                 }
 
         "bleed" ->
@@ -2319,17 +2445,8 @@ toggle key m =
             , bridge "theme" [ ( "value", E.string theme ) ]
             )
 
-        "per-artwork" ->
-            ( { m | perArtwork = not m.perArtwork, drafts = artworkDrafts m.drafts }, Cmd.none )
-
-        "clear-override" ->
-            schedule { m | request = { r | pageOverrides = List.filter (\p -> p.pageNumber /= m.selectedPage) r.pageOverrides }, drafts = artworkDrafts m.drafts }
-
         "clear-bleed" ->
             schedule { m | request = { r | sourceBleedOverride = Nothing }, drafts = Dict.remove "source-bleed" (Dict.remove "invalid:source-bleed" m.drafts) }
-
-        "crop-reset" ->
-            schedule { m | request = overrideFit m { mode = (effectiveFit m).mode, position = { x = 0.5, y = 0.5 } }, drafts = Dict.remove "crop-x" (Dict.remove "crop-y" (Dict.remove "invalid:crop-x" (Dict.remove "invalid:crop-y" m.drafts))) }
 
         "rotate-back" ->
             schedule { m | request = { r | duplex = Just { duplex | rotateBack180 = not duplex.rotateBack180 } } }
@@ -2369,24 +2486,24 @@ applyDialog m =
             in
             case V.pages count m.rangeDraft of
                 Err _ ->
-                    ( m, Cmd.none )
+                    ( { m | rangeChecked = True }, Cmd.none )
 
                 Ok _ ->
                     let
                         ( next, cmd ) =
-                            field "pages" m.rangeDraft m
+                            field "pages" (V.normalizePages m.rangeDraft) m
                     in
                     ( { next | dialog = "" }, Cmd.batch [ cmd, bridge "closeDialog" [] ] )
 
         "quantities" ->
-            case V.whole 0 10000 m.bulkDraft of
+            case V.whole 1 10000 m.bulkDraft of
                 Err _ ->
                     ( m, Cmd.none )
 
                 Ok n ->
                     let
                         ( next, cmd ) =
-                            schedule { m | request = withQuantities (List.repeat (List.length (I.quantities m.request)) n) m.request, quantityDrafts = Dict.empty, drafts = Dict.remove "copies" (Dict.remove "invalid:copies" m.drafts), dialog = "" }
+                            schedule { m | request = withQuantities (List.repeat (List.length (I.quantities m.request)) n) m.request, quantityDrafts = Dict.empty, drafts = Dict.remove "copies" (Dict.remove "invalid:copies" m.drafts), dialog = "", quantitySnapshot = Nothing }
                     in
                     ( next, Cmd.batch [ cmd, bridge "closeDialog" [] ] )
 
@@ -2493,7 +2610,7 @@ submitTo destination m =
                 { m | epoch = m.epoch + 1, busy = True, phase = "Uploading", progress = 0, error = "", notice = "", jobKind = "export", retryKind = "export", job = Nothing }
         in
         if List.isEmpty m.files || not rangeValid || not chunkValid || (m.operation == Impose && (not (validSetup m) || not m.layoutReady)) then
-            ( { m | error = "Correct the highlighted settings before exporting." }, Cmd.none )
+            ( problem "Correct the highlighted settings before exporting." m, Cmd.none )
 
         else if m.operation == YardSign then
             case m.files of
@@ -2514,17 +2631,17 @@ submitTo destination m =
                                 Http.expectBytesResponse (YardExported next.epoch destination (stem ++ "-yard-sign.pdf"))
                                     (\res ->
                                         case res of
-                                            Http.BadUrl_ url ->
-                                                Err (Http.BadUrl url)
+                                            Http.BadUrl_ _ ->
+                                                Err Failure.Unreadable
 
                                             Http.Timeout_ ->
-                                                Err Http.Timeout
+                                                Err Failure.TimedOut
 
                                             Http.NetworkError_ ->
-                                                Err Http.NetworkError
+                                                Err Failure.Unreachable
 
-                                            Http.BadStatus_ meta _ ->
-                                                Err (Http.BadStatus meta.statusCode)
+                                            Http.BadStatus_ meta body ->
+                                                Err (Failure.Rejected meta.statusCode (bytesText body))
 
                                             Http.GoodStatus_ _ bytes ->
                                                 Ok bytes
@@ -2533,10 +2650,10 @@ submitTo destination m =
                         ( { next | delivery = "" }, request "POST" "api/yard-sign" (Http.multipartBody parts) response (Just "job-upload") )
 
                     else
-                        ( { m | error = "Choose a PDF and correct the sign settings." }, Cmd.none )
+                        ( problem "Choose a PDF and correct the sign settings." m, Cmd.none )
 
                 _ ->
-                    ( { m | error = "Choose one PDF for Yard Signs." }, Cmd.none )
+                    ( problem "Choose one PDF for Yard Signs." m, Cmd.none )
 
         else
             ( next, request "POST" "jobs" (Http.multipartBody parts) (expect (Created next.epoch "export") Ok) (Just "job-upload") )
@@ -2553,6 +2670,9 @@ browserEvent event m =
 
         token =
             get "token" D.int -1
+
+        bridgeFailure () =
+            Failure.fromBridge (get "status" D.int -1) (get "message" D.string "")
     in
     case action of
         "yardPreview" ->
@@ -2564,10 +2684,20 @@ browserEvent event m =
                 ( m, Cmd.none )
 
             else
-                ( { m | yardProof = { proof | url = get "url" D.string "", error = get "message" D.string "" } }, Cmd.none )
+                ( { m
+                    | yardProof =
+                        { proof
+                            | url = get "url" D.string ""
+                            , error =
+                                if get "error" D.bool False then
+                                    Failure.withFile (singleFileName m.files) (bridgeFailure ())
 
-        "finishedSizeCommitted" ->
-            ( { m | sizeInput = Nothing }, Cmd.none )
+                                else
+                                    ""
+                        }
+                  }
+                , Cmd.none
+                )
 
         "pageThumbnails" ->
             if token /= m.pageToken || not m.pageOrganizer then
@@ -2588,7 +2718,7 @@ browserEvent event m =
                 ( m, Cmd.none )
 
             else
-                ( { m | pageLoading = False, pageError = get "message" D.string "Could not load thumbnails. You can still organize pages by their labels." }, Cmd.none )
+                ( { m | pageLoading = False, pageError = "Could not load thumbnails. You can still organize pages by their labels. " ++ Failure.message (bridgeFailure ()) }, Cmd.none )
 
         "preview" ->
             if token /= m.previewToken || m.operation /= Impose then
@@ -2608,14 +2738,29 @@ browserEvent event m =
 
         "previewError" ->
             if token == m.previewToken then
-                ( { m | previewLoading = False, previewError = get "message" D.string "Preview failed. Retry.", retryKind = "preview" }, Cmd.none )
+                let
+                    failure =
+                        bridgeFailure ()
+                in
+                ( { m
+                    | previewLoading = False
+                    , previewError = "The sheet preview could not be shown. " ++ Failure.message failure
+                    , retryKind =
+                        if Failure.retryable failure then
+                            "preview"
+
+                        else
+                            ""
+                  }
+                , Cmd.none
+                )
 
             else
                 ( m, Cmd.none )
 
         "downloadError" ->
             if token == m.epoch then
-                ( { m | busy = False, job = Nothing, error = get "message" D.string "Download failed. Retry.", notice = "" }, Maybe.map (\id -> delete ("jobs/" ++ id)) m.job |> Maybe.withDefault Cmd.none )
+                ( failed "export" Nothing (bridgeFailure ()) { m | busy = False, job = Nothing, notice = "" }, deleteJobOf m.job )
 
             else
                 ( m, Cmd.none )
@@ -2630,19 +2775,6 @@ browserEvent event m =
         "visible" ->
             updateWorkflow (Lease (Time.millisToPosix 0)) m
 
-        "crop" ->
-            let
-                fit =
-                    effectiveFit m
-
-                x =
-                    clamp 0 1 (get "x" D.float fit.position.x)
-
-                y =
-                    clamp 0 1 (get "y" D.float fit.position.y)
-            in
-            schedule { m | request = overrideFit m { fit | position = { x = x, y = y } }, drafts = Dict.remove "crop-x" (Dict.remove "crop-y" m.drafts) }
-
         "theme" ->
             ( { m | theme = get "value" D.string m.theme }, Cmd.none )
 
@@ -2655,7 +2787,7 @@ browserEvent event m =
                     get "page" D.int 0
             in
             if m.operation == Impose && not m.busy && m.layoutReady && not m.previewLoading && page >= 1 && page <= Maybe.withDefault 0 m.request.sourcePageCount then
-                ( { m | selectedPage = page, selectedImpression = Just (get "index" D.int 0), artworkMenu = Just page, drafts = artworkDrafts m.drafts }
+                ( { m | selectedPage = page, selectedImpression = Just (get "index" D.int 0), artworkMenu = Just page }
                 , bridge "artworkMenu" [ ( "x", E.float (get "x" D.float 0) ), ( "y", E.float (get "y" D.float 0) ), ( "trigger", E.string (get "trigger" D.string "") ) ]
                 )
 
@@ -2666,33 +2798,29 @@ browserEvent event m =
             ( { m | artworkMenu = Nothing }, Cmd.none )
 
         "closeDialog" ->
-            ( { m | dialog = "" }, Cmd.none )
+            dismissDialog m
 
         _ ->
             ( m, Cmd.none )
 
 
-artworkDrafts : Dict.Dict String String -> Dict.Dict String String
-artworkDrafts drafts =
-    Dict.filter
-        (\key _ ->
-            let
-                fieldKey =
-                    if String.startsWith "invalid:" key then
-                        String.dropLeft 8 key
-
-                    else
-                        key
-            in
-            not (String.startsWith "artwork-" fieldKey || String.startsWith "crop-" fieldKey)
-        )
-        drafts
-
-
 save : String -> Model -> ( Model, Cmd Msg )
 save kind m =
-    if not (validSetup m) || (kind /= "presets" && not m.layoutReady) || String.isEmpty (String.trim m.savedName) then
-        ( { m | error = "Enter a name and complete a valid setup before saving." }, Cmd.none )
+    if String.isEmpty (String.trim m.savedName) then
+        -- A missing name is shown on the name field itself; Retry cannot help.
+        ( { m
+            | nameError =
+                if kind == "presets" then
+                    "Enter a preset name."
+
+                else
+                    "Enter a name for this job."
+          }
+        , bridge "focus" [ ( "id", E.string "setup-name" ) ]
+        )
+
+    else if not (validSetup m) || (kind /= "presets" && not m.layoutReady) then
+        ( problem "Complete a valid setup before saving." m, Cmd.none )
 
     else
         let
@@ -2730,7 +2858,7 @@ discardJob kind id =
         Http.get { url = "jobs/" ++ id ++ "/download", expect = jsonExpect (WorkspaceDiscarded id) (D.field "sourceId" D.string) }
 
     else
-        delete ("jobs/" ++ id)
+        deleteJob id
 
 
 pageOrderParts : Model -> List Http.Part
@@ -2775,11 +2903,7 @@ openPagesInternal m =
                 ( next
                 , Cmd.batch
                     [ cmd
-                    , if m.pageSourceOwned then
-                        Maybe.map (\id -> delete ("gang-up/sources/" ++ id)) m.pageSource |> Maybe.withDefault Cmd.none
-
-                      else
-                        Cmd.none
+                    , deleteOwnedPageSource m
                     ]
                 )
 
@@ -2845,36 +2969,87 @@ applyPageOrder m =
                 ( next, request "POST" ("gang-up/sources/" ++ source.sourceId ++ "/order") (Http.jsonBody (E.object [ ( "pageOrder", E.list E.int (List.filterMap relative m.pageDraft) ) ])) (jsonExpect (OrderedSource next.epoch) A.preparedSourceResponseDecoder) Nothing )
 
 
-smartSize : Model -> Model
-smartSize m =
-    let
-        candidate =
-            if m.autoFinishedSize then
-                Maybe.map (\source -> { baseRequest | finishedCutSize = I.detectedFinishedSize source.analysis }) m.source |> Maybe.withDefault baseRequest
+{-| The automatic finished size is the detected artwork size, reduced
+proportionally when it is larger than the current sheet. It is recomputed from
+the artwork every time, so it follows the sheet back up when the sheet grows.
+A size the person entered, or one from a preset or saved setup, is never
+changed here; `sizeOverflow` explains when it does not fit.
+-}
+automaticSize : Model -> Model
+automaticSize m =
+    case ( m.autoFinishedSize, m.source ) of
+        ( True, Just source ) ->
+            let
+                r =
+                    m.request
 
-            else
-                baseRequest
+                detected =
+                    I.detectedFinishedSize source.analysis
 
-        baseRequest =
-            m.request
+                fitted =
+                    I.fitToSheet { r | finishedCutSize = detected }
+            in
+            { m
+                | request = fitted
+                , drafts =
+                    if fitted.finishedCutSize == r.finishedCutSize then
+                        m.drafts
 
-        fitted =
-            I.fitToSheet candidate
+                    else
+                        m.drafts |> Dict.remove "finished-width" |> Dict.remove "finished-height"
+                , sizeNotice =
+                    if fitted.finishedCutSize == detected then
+                        ""
 
-        dimensions size =
-            String.fromFloat size.width ++ " × " ++ String.fromFloat size.height ++ " in"
-    in
-    if fitted.finishedCutSize == m.request.finishedCutSize then
-        m
+                    else
+                        I.dimensions detected ++ " doesn't fit this sheet. Reduced to " ++ I.dimensions fitted.finishedCutSize ++ "."
+            }
+
+        _ ->
+            { m | sizeNotice = "" }
+
+
+quantitiesValid : Model -> Bool
+quantitiesValid m =
+    Dict.isEmpty (Dict.filter (\_ v -> Result.toMaybe (V.whole 0 10000 v) == Nothing) m.quantityDrafts) && m.request.quantityRequested > 0 && m.request.quantityRequested <= 10000
+
+
+{-| Closing the quantities dialog without Done (Cancel, Escape or ×) restores
+the copies it opened with.
+-}
+dismissDialog : Model -> ( Model, Cmd Msg )
+dismissDialog m =
+    case ( m.dialog, m.quantitySnapshot ) of
+        ( "quantities", Just snapshot ) ->
+            let
+                r =
+                    m.request
+
+                restored =
+                    { m | dialog = "", quantitySnapshot = Nothing, quantityDrafts = snapshot.drafts, request = { r | impressionQuantities = snapshot.impressionQuantities, quantityRequested = snapshot.quantityRequested } }
+
+                ( next, cmd ) =
+                    if restored.request == m.request && restored.quantityDrafts == m.quantityDrafts then
+                        ( restored, Cmd.none )
+
+                    else
+                        schedule restored
+            in
+            ( next, Cmd.batch [ cmd, bridge "closeDialog" [] ] )
+
+        _ ->
+            ( { m | dialog = "", quantitySnapshot = Nothing }, bridge "closeDialog" [] )
+
+
+jobFiles : Model -> List Selected
+jobFiles m =
+    if List.isEmpty m.pending then
+        m.files
 
     else
-        { m
-            | request = fitted
-            , drafts = m.drafts |> Dict.remove "finished-width" |> Dict.remove "finished-height"
-            , sizeNotice =
-                if candidate.finishedCutSize == fitted.finishedCutSize then
-                    "Original artwork size restored for this sheet."
+        m.pending
 
-                else
-                    dimensions candidate.finishedCutSize ++ " artwork fitted proportionally to " ++ dimensions fitted.finishedCutSize ++ " for this sheet."
-        }
+
+bytesText : Bytes.Bytes -> String
+bytesText bytes =
+    Bytes.Decode.decode (Bytes.Decode.string (Bytes.width bytes)) bytes |> Maybe.withDefault ""

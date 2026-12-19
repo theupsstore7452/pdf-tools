@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 pub(crate) fn validate_page_order(order: &[usize], count: usize) -> AppResult<()> {
     if count == 0 || count > MAX_SOURCE_PDF_PAGES || order.len() != count {
-        return Err(AppError::bad_request(
+        return Err(AppError::invalid_request(
             "Page order must contain every source page exactly once.",
         ));
     }
@@ -18,7 +18,7 @@ pub(crate) fn validate_page_order(order: &[usize], count: usize) -> AppResult<()
         .iter()
         .any(|n| *n == 0 || *n > count || !seen.insert(*n))
     {
-        return Err(AppError::bad_request(
+        return Err(AppError::invalid_request(
             "Page order must contain every source page exactly once.",
         ));
     }
@@ -27,9 +27,9 @@ pub(crate) fn validate_page_order(order: &[usize], count: usize) -> AppResult<()
 
 pub(crate) fn parse_page_order(value: &str) -> AppResult<Vec<usize>> {
     let order: Vec<usize> = serde_json::from_str(value)
-        .map_err(|_| AppError::bad_request("pageOrder must be an array of page numbers."))?;
+        .map_err(|_| AppError::invalid_request("pageOrder must be an array of page numbers."))?;
     if order.is_empty() || order.len() > MAX_SOURCE_PDF_PAGES {
-        return Err(AppError::bad_request(
+        return Err(AppError::invalid_request(
             "Page order has an invalid number of pages.",
         ));
     }
@@ -39,9 +39,9 @@ pub(crate) fn parse_page_order(value: &str) -> AppResult<Vec<usize>> {
 fn inherited(document: &Document, mut id: ObjectId, key: &[u8]) -> AppResult<Option<Object>> {
     let mut seen = HashSet::new();
     while seen.insert(id) {
-        let dict = document
-            .get_dictionary(id)
-            .map_err(|e| AppError::bad_request_cause("Unreadable PDF page tree.", e))?;
+        let dict = document.get_dictionary(id).map_err(|e| {
+            AppError::bad_request_cause(super::pdf_io::unreadable_pdf_message(None), e)
+        })?;
         if let Ok(value) = dict.get(key) {
             return Ok(Some(value.clone()));
         }
@@ -50,7 +50,9 @@ fn inherited(document: &Document, mut id: ObjectId, key: &[u8]) -> AppResult<Opt
             Err(_) => return Ok(None),
         }
     }
-    Err(AppError::bad_request("PDF page tree contains a cycle."))
+    Err(AppError::bad_request(
+        super::pdf_io::unreadable_pdf_message(None),
+    ))
 }
 
 pub(crate) fn reorder_pdf(
@@ -58,8 +60,12 @@ pub(crate) fn reorder_pdf(
     order: &[usize],
     max_bytes: Option<usize>,
 ) -> AppResult<UploadFile> {
-    let mut document = Document::load_mem(&file.bytes)
-        .map_err(|e| AppError::bad_request_cause("Could not read PDF pages to organize.", e))?;
+    let mut document = Document::load_mem(&file.bytes).map_err(|e| {
+        AppError::bad_request_cause(
+            super::pdf_io::unreadable_pdf_message(Some(&file.filename)),
+            e,
+        )
+    })?;
     let pages = document.get_pages().into_values().collect::<Vec<_>>();
     validate_page_order(order, pages.len())?;
     if order.iter().copied().eq(1..=pages.len()) {
@@ -74,9 +80,9 @@ pub(crate) fn reorder_pdf(
                 values.set(key, value);
             }
         }
-        let page = document
-            .get_dictionary_mut(*id)
-            .map_err(|e| AppError::bad_request_cause("Unreadable PDF page.", e))?;
+        let page = document.get_dictionary_mut(*id).map_err(|e| {
+            AppError::bad_request_cause(super::pdf_io::unreadable_pdf_message(None), e)
+        })?;
         for (key, value) in values.iter() {
             page.set(key.clone(), value.clone());
         }
@@ -89,7 +95,7 @@ pub(crate) fn reorder_pdf(
     );
     document
         .catalog_mut()
-        .map_err(|e| AppError::bad_request_cause("Unreadable PDF catalog.", e))?
+        .map_err(|e| AppError::bad_request_cause(super::pdf_io::unreadable_pdf_message(None), e))?
         .set("Pages", root);
     let mut output =
         BoundedBytes::new(super::estimated_lopdf_output_capacity(&document), max_bytes);

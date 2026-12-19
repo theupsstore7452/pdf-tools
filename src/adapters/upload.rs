@@ -7,12 +7,14 @@ use axum::extract::Multipart;
 use bytes::Bytes;
 use tokio::{fs, io::AsyncWriteExt};
 
-use crate::error::{AppError, AppResult};
+use crate::error::{file_label, AppError, AppResult, UPLOAD_TOO_LARGE_MESSAGE};
 
 const MULTIPART_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const MAX_TEXT_FIELD_BYTES: usize = 64 * 1024;
 const MAX_MULTIPART_TEXT_FIELDS: usize = 200;
 const MAX_MULTIPART_FILES: usize = 512;
+const FORM_TOO_LARGE: &str =
+    "The settings sent with these files were too large for the server. Reload PDF Tools and try again.";
 const IMPOSE_STAGING_DIRECTORY: &str = "impose-staging";
 const IMPOSE_STAGING_PREFIX: &str = "pdf-tools-impose-";
 const IMPOSE_STAGING_SUFFIX: &str = ".upload";
@@ -124,11 +126,17 @@ impl StagedImposeUpload {
             .map_err(|error| AppError::internal_cause("could not inspect staged image", error))?
             .len();
         let capacity = usize::try_from(length).map_err(|_| {
-            AppError::payload_too_large("staged image is too large for the image parser")
+            AppError::payload_too_large(format!(
+                "{} is too large to open as an image. Use a smaller image.",
+                file_label(&self.filename)
+            ))
         })?;
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(capacity).map_err(|error| {
-            AppError::payload_too_large(format!("staged image cannot be allocated: {error}"))
+        bytes.try_reserve_exact(capacity).map_err(|_| {
+            AppError::payload_too_large(format!(
+                "{} is too large to open on this server. Use a smaller image.",
+                file_label(&self.filename)
+            ))
         })?;
         input
             .read_to_end(&mut bytes)
@@ -173,7 +181,11 @@ async fn read_upload_part<T>(
 ) -> AppResult<T> {
     tokio::time::timeout(idle_timeout, read)
         .await
-        .map_err(|_| AppError::RequestTimeout("upload stalled; please retry".to_string()))?
+        .map_err(|_| {
+            AppError::RequestTimeout(
+                "The upload stalled. Check the connection and add the files again.".to_string(),
+            )
+        })?
         .map_err(AppError::from)
 }
 
@@ -193,7 +205,9 @@ async fn collect_staged_impose_multipart(
         let name = field.name().unwrap_or("").to_string();
         if matches!(name.as_str(), "file" | "files" | "files[]") {
             if staged.len() >= MAX_MULTIPART_FILES {
-                return Err(AppError::bad_request("too many impose artwork files"));
+                return Err(AppError::bad_request(format!(
+                    "Add at most {MAX_MULTIPART_FILES} artwork files at a time."
+                )));
             }
             let filename = field
                 .file_name()
@@ -217,9 +231,9 @@ async fn collect_staged_impose_multipart(
                 })?;
             let mut size = 0usize;
             while let Some(chunk) = read_upload_part(field.chunk(), limits.read_timeout).await? {
-                size = size.checked_add(chunk.len()).ok_or_else(|| {
-                    AppError::payload_too_large("uploaded file size cannot be represented")
-                })?;
+                size = size
+                    .checked_add(chunk.len())
+                    .ok_or_else(|| AppError::payload_too_large(UPLOAD_TOO_LARGE_MESSAGE))?;
                 total_file_bytes = checked_impose_upload_growth(
                     total_file_bytes,
                     chunk.len(),
@@ -234,37 +248,35 @@ async fn collect_staged_impose_multipart(
             })?;
             drop(output);
             if size == 0 {
-                return Err(AppError::bad_request("uploaded file is empty"));
+                return Err(empty_file_error(&upload.filename));
             }
             staged.push(upload);
         } else if !name.is_empty() {
             text_field_count += 1;
             if text_field_count > MAX_MULTIPART_TEXT_FIELDS {
-                return Err(AppError::payload_too_large(format!(
-                    "multipart forms are limited to {MAX_MULTIPART_TEXT_FIELDS} text fields"
-                )));
+                return Err(AppError::payload_too_large(FORM_TOO_LARGE));
             }
             let mut bytes = Vec::new();
             while let Some(chunk) = read_upload_part(field.chunk(), limits.read_timeout).await? {
-                let new_len = bytes.len().checked_add(chunk.len()).ok_or_else(|| {
-                    AppError::payload_too_large("multipart text field is too large")
-                })?;
+                let new_len = bytes
+                    .len()
+                    .checked_add(chunk.len())
+                    .ok_or_else(|| AppError::payload_too_large(FORM_TOO_LARGE))?;
                 if new_len > MAX_TEXT_FIELD_BYTES {
-                    return Err(AppError::payload_too_large(format!(
-                        "multipart text fields are limited to {MAX_TEXT_FIELD_BYTES} bytes"
-                    )));
+                    return Err(AppError::payload_too_large(FORM_TOO_LARGE));
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            let value = String::from_utf8(bytes)
-                .map_err(|_| AppError::bad_request(format!("field `{name}` is not valid UTF-8")))?;
+            let value = String::from_utf8(bytes).map_err(|_| {
+                AppError::invalid_request(format!("field `{name}` is not valid UTF-8"))
+            })?;
             fields.push((name, value.trim().to_string()));
         }
     }
     Ok(StagedImposeForm {
         files: if staged.is_empty() {
             return Err(AppError::bad_request(
-                "impose requires one or more PDF, PNG, or JPEG files",
+                "Add at least one PDF, PNG, or JPEG file.",
             ));
         } else {
             staged
@@ -280,12 +292,10 @@ fn checked_impose_upload_growth(
 ) -> AppResult<usize> {
     let total_bytes = current_total_bytes
         .checked_add(chunk_bytes)
-        .ok_or_else(|| {
-            AppError::payload_too_large("total impose upload size cannot be represented")
-        })?;
+        .ok_or_else(|| AppError::payload_too_large(UPLOAD_TOO_LARGE_MESSAGE))?;
     if let Some(max_total_bytes) = max_total_bytes.filter(|max| total_bytes > *max) {
         return Err(AppError::payload_too_large(format!(
-            "impose artwork exceeds the configured {} MiB total upload limit",
+            "These files add up to more than this server accepts ({} MB in total). Use smaller files or fewer at once.",
             max_total_bytes / (1024 * 1024)
         )));
     }
@@ -359,18 +369,18 @@ impl FormData {
 
     pub(crate) fn required_field(&self, name: &str) -> AppResult<&str> {
         self.field(name)
-            .ok_or_else(|| AppError::bad_request(format!("missing field `{name}`")))
+            .ok_or_else(|| AppError::invalid_request(format!("missing field `{name}`")))
     }
 
     pub(crate) fn into_one_file(self) -> AppResult<UploadFile> {
         if self.files.len() != 1 {
-            return Err(AppError::bad_request("expected exactly one file"));
+            return Err(AppError::bad_request("Choose one file."));
         }
 
         self.files
             .into_iter()
             .next()
-            .ok_or_else(|| AppError::bad_request("expected exactly one file"))
+            .ok_or_else(|| AppError::bad_request("Choose one file."))
     }
 }
 
@@ -398,7 +408,7 @@ async fn collect_multipart(mut multipart: Multipart) -> AppResult<FormData> {
         if name == "file" || name == "files" || name == "files[]" {
             if form.files.len() >= MAX_MULTIPART_FILES {
                 return Err(AppError::payload_too_large(format!(
-                    "multipart forms are limited to {MAX_MULTIPART_FILES} files"
+                    "Add at most {MAX_MULTIPART_FILES} files at a time."
                 )));
             }
             let mut bytes = Vec::new();
@@ -412,7 +422,7 @@ async fn collect_multipart(mut multipart: Multipart) -> AppResult<FormData> {
                 total_file_bytes = total_len;
             }
             if bytes.is_empty() {
-                return Err(AppError::bad_request("uploaded file is empty"));
+                return Err(empty_file_error(&filename));
             }
             form.files.push(UploadFile {
                 filename,
@@ -421,24 +431,22 @@ async fn collect_multipart(mut multipart: Multipart) -> AppResult<FormData> {
         } else {
             text_field_count += 1;
             if text_field_count > MAX_MULTIPART_TEXT_FIELDS {
-                return Err(AppError::payload_too_large(format!(
-                    "multipart forms are limited to {MAX_MULTIPART_TEXT_FIELDS} text fields"
-                )));
+                return Err(AppError::payload_too_large(FORM_TOO_LARGE));
             }
             let mut bytes = Vec::new();
             while let Some(chunk) = read_upload_part(field.chunk(), MULTIPART_READ_TIMEOUT).await? {
-                let new_len = bytes.len().checked_add(chunk.len()).ok_or_else(|| {
-                    AppError::payload_too_large("multipart text field is too large")
-                })?;
+                let new_len = bytes
+                    .len()
+                    .checked_add(chunk.len())
+                    .ok_or_else(|| AppError::payload_too_large(FORM_TOO_LARGE))?;
                 if new_len > MAX_TEXT_FIELD_BYTES {
-                    return Err(AppError::payload_too_large(format!(
-                        "multipart text fields are limited to {MAX_TEXT_FIELD_BYTES} bytes"
-                    )));
+                    return Err(AppError::payload_too_large(FORM_TOO_LARGE));
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            let value = String::from_utf8(bytes)
-                .map_err(|_| AppError::bad_request(format!("field `{name}` is not valid UTF-8")))?;
+            let value = String::from_utf8(bytes).map_err(|_| {
+                AppError::invalid_request(format!("field `{name}` is not valid UTF-8"))
+            })?;
             form.fields.push((name, value.trim().to_string()));
         }
     }
@@ -453,10 +461,10 @@ fn checked_file_growth(
 ) -> AppResult<(usize, usize)> {
     let file_bytes = current_file_bytes
         .checked_add(chunk_bytes)
-        .ok_or_else(|| AppError::payload_too_large("uploaded file is too large"))?;
+        .ok_or_else(|| AppError::payload_too_large(UPLOAD_TOO_LARGE_MESSAGE))?;
     let total_bytes = current_total_bytes
         .checked_add(chunk_bytes)
-        .ok_or_else(|| AppError::payload_too_large("multipart files are too large"))?;
+        .ok_or_else(|| AppError::payload_too_large(UPLOAD_TOO_LARGE_MESSAGE))?;
     Ok((file_bytes, total_bytes))
 }
 
@@ -495,29 +503,26 @@ pub(crate) fn is_supported_image(bytes: &[u8]) -> bool {
 
 pub(crate) fn require_files(files: &[UploadFile]) -> AppResult<()> {
     if files.is_empty() {
-        Err(AppError::bad_request("expected at least one file"))
+        Err(AppError::bad_request("Add at least one file first."))
     } else {
         Ok(())
     }
 }
 
-pub(crate) fn require_pdfs(files: &[UploadFile], context: &str) -> AppResult<()> {
+pub(crate) fn require_pdfs(files: &[UploadFile]) -> AppResult<()> {
     require_files(files)?;
     if let Some(file) = files.iter().find(|file| !is_pdf(&file.bytes)) {
-        return Err(AppError::bad_request(format!(
-            "{context}: `{}`",
-            file.filename
-        )));
+        return Err(not_a_pdf_error(&file.filename));
     }
     Ok(())
 }
 
-pub(crate) fn require_images(files: &[UploadFile], context: &str) -> AppResult<()> {
+pub(crate) fn require_images(files: &[UploadFile]) -> AppResult<()> {
     require_files(files)?;
     if let Some(file) = files.iter().find(|file| !is_supported_image(&file.bytes)) {
         return Err(AppError::bad_request(format!(
-            "{context}: `{}`",
-            file.filename
+            "{} can't be used here. Choose PNG or JPEG images.",
+            file_label(&file.filename)
         )));
     }
     Ok(())
@@ -531,31 +536,44 @@ pub(crate) fn require_at_least_pdfs(
     if files.len() < min {
         return Err(AppError::bad_request(count_message));
     }
-    require_pdfs(files, "expected PDF input")
+    require_pdfs(files)
 }
 
-pub(crate) fn require_one_pdf(form: FormData, context: &str) -> AppResult<UploadFile> {
-    let file = form.into_one_file()?;
-    if !is_pdf(&file.bytes) {
-        return Err(AppError::bad_request(format!(
-            "{context}: `{}`",
-            file.filename
-        )));
-    }
-    Ok(file)
-}
-
-pub(crate) fn require_one_impose_source(form: FormData, context: &str) -> AppResult<UploadFile> {
+pub(crate) fn require_one_pdf(form: FormData) -> AppResult<UploadFile> {
     let file = form
         .into_one_file()
-        .map_err(|_| AppError::bad_request("impose requires exactly one PDF, PNG, or JPEG file"))?;
+        .map_err(|_| AppError::bad_request("Choose one PDF."))?;
+    if !is_pdf(&file.bytes) {
+        return Err(not_a_pdf_error(&file.filename));
+    }
+    Ok(file)
+}
+
+pub(crate) fn require_one_impose_source(form: FormData) -> AppResult<UploadFile> {
+    let file = form
+        .into_one_file()
+        .map_err(|_| AppError::bad_request("Choose one PDF, PNG, or JPEG file."))?;
     if !is_pdf(&file.bytes) && !is_supported_image(&file.bytes) {
         return Err(AppError::bad_request(format!(
-            "{context}: `{}` is not a PDF, PNG, or JPEG",
-            file.filename
+            "{} can't be used here. Choose a PDF, PNG, or JPEG file.",
+            file_label(&file.filename)
         )));
     }
     Ok(file)
+}
+
+fn not_a_pdf_error(filename: &str) -> AppError {
+    AppError::bad_request(format!(
+        "{} isn't a PDF. Choose a PDF file.",
+        file_label(filename)
+    ))
+}
+
+fn empty_file_error(filename: &str) -> AppError {
+    AppError::bad_request(format!(
+        "{} is empty (0 bytes). Choose another file.",
+        file_label(filename)
+    ))
 }
 
 #[cfg(test)]
@@ -840,30 +858,28 @@ mod tests {
     fn require_files_rejects_empty_uploads() {
         assert_eq!(
             require_files(&[]).unwrap_err().to_string(),
-            "expected at least one file"
+            "Add at least one file first."
         );
     }
 
     #[test]
     fn pdf_validation_reports_offending_filename() {
-        let error = require_pdfs(
-            &[file("notes.txt", b"not a pdf")],
-            "target=png/jpeg requires PDF input",
-        )
-        .unwrap_err();
+        let error = require_pdfs(&[file("notes.txt", b"not a pdf")]).unwrap_err();
 
-        assert!(error.to_string().contains("notes.txt"));
+        assert_eq!(
+            error.to_string(),
+            "notes.txt isn't a PDF. Choose a PDF file."
+        );
     }
 
     #[test]
     fn image_validation_reports_offending_filename() {
-        let error = require_images(
-            &[file("notes.txt", b"not an image")],
-            "target=pdf requires PNG or JPEG input",
-        )
-        .unwrap_err();
+        let error = require_images(&[file("notes.txt", b"not an image")]).unwrap_err();
 
-        assert!(error.to_string().contains("notes.txt"));
+        assert_eq!(
+            error.to_string(),
+            "notes.txt can't be used here. Choose PNG or JPEG images."
+        );
     }
 
     #[test]
@@ -881,17 +897,15 @@ mod tests {
             fields: Vec::new(),
         };
         assert_eq!(
-            require_one_pdf(multiple, "split requires a PDF input")
-                .unwrap_err()
-                .to_string(),
-            "expected exactly one file"
+            require_one_pdf(multiple).unwrap_err().to_string(),
+            "Choose one PDF."
         );
 
         let invalid = FormData {
             files: vec![file("notes.txt", b"not a pdf")],
             fields: Vec::new(),
         };
-        let error = require_one_pdf(invalid, "split requires a PDF input").unwrap_err();
+        let error = require_one_pdf(invalid).unwrap_err();
         assert!(error.to_string().contains("notes.txt"));
     }
 

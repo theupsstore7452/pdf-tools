@@ -67,16 +67,18 @@ impl PresetStore {
             .filter(|id| !id.trim().is_empty())
             .unwrap_or_else(|| unique_preset_id(&input.name, &saved));
         if !valid_identifier(&id) {
-            return Err(AppError::bad_request(
+            return Err(AppError::invalid_request(
                 "preset id contains unsupported characters",
             ));
         }
         if saved.iter().any(|preset| preset.id == id) {
-            return Err(AppError::bad_request("preset id already exists"));
+            return Err(AppError::bad_request(
+                "This preset already exists. Reload the presets and try again.",
+            ));
         }
         if saved.len() >= MAX_SAVED_RECORDS {
             return Err(AppError::bad_request(format!(
-                "no more than {MAX_SAVED_RECORDS} saved presets are supported"
+                "You can save up to {MAX_SAVED_RECORDS} presets. Delete one you no longer use, then save again."
             )));
         }
         let preset = preset_from_input(id, input);
@@ -92,7 +94,9 @@ impl PresetStore {
         let index = saved
             .iter()
             .position(|preset| preset.id == id)
-            .ok_or_else(|| AppError::bad_request("preset not found"))?;
+            .ok_or_else(|| {
+                AppError::bad_request("This preset was deleted. Reload the presets and try again.")
+            })?;
         let preset = preset_from_input(id.to_string(), input);
         let saved_preset = saved
             .get_mut(index)
@@ -108,7 +112,9 @@ impl PresetStore {
         let before = saved.len();
         saved.retain(|preset| preset.id != id);
         if saved.len() == before {
-            return Err(AppError::bad_request("preset not found"));
+            return Err(AppError::bad_request(
+                "This preset was deleted. Reload the presets and try again.",
+            ));
         }
         self.write_saved_unlocked(&saved)
     }

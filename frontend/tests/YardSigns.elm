@@ -1,6 +1,7 @@
 module YardSigns exposing (tests)
 
 import Expect
+import Failure
 import Http
 import Json.Encode as E
 import Main
@@ -28,6 +29,13 @@ tests =
             \_ ->
                 Expect.equal [ True, True, False, False, False, False, False ]
                     (List.map validYardDimension [ "18.25", "199.5", "0", "-1", "", "199.51", "Infinity" ])
+        , test "Custom dimensions ignore surrounding spaces but reject partial and exponent forms" <|
+            \_ ->
+                Expect.equal ( [ Just 12, Just 12.5, Just 0.5 ], [ Nothing, Nothing, Nothing, Nothing, Nothing ] )
+                    ( List.map parseYardDimension [ " 12 ", "12.50", ".5" ], List.map parseYardDimension [ "12.", "1e2", "+3", "1.2.3", "0x10" ] )
+        , test "Only a parsed custom size reaches the proof and export" <|
+            \_ ->
+                chosen |> step (Field "yard-size" "custom") |> step (Field "yard-width" " 12.50 ") |> step (Field "yard-height" "9") |> yardDimensions |> Expect.equal ( "12.5", "9" )
         , test "Each preset supplies its finished width and height in selection order" <|
             \_ ->
                 List.map (\key -> chosen |> step (Field "yard-size" key) |> yardDimensions) [ "18x24", "24x18", "24x36", "36x24" ]
@@ -77,7 +85,7 @@ tests =
                 { chosen | yardProof = current } |> step (YardSource 1 (Ok "old")) |> .yardProof |> Expect.equal current
         , test "A stale export failure does not interrupt a later operation" <|
             \_ ->
-                step (YardExported (chosen.epoch - 1) Download "sign.pdf" (Err Http.Timeout)) chosen
+                step (YardExported (chosen.epoch - 1) Download "sign.pdf" (Err Failure.TimedOut)) chosen
                     |> .error
                     |> Expect.equal ""
         ]

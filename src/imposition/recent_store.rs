@@ -68,14 +68,16 @@ impl RecentGangUpStore {
 
     pub(crate) fn delete(&self, id: &str) -> AppResult<()> {
         if !valid_identifier(id) {
-            return Err(AppError::bad_request("invalid recent job id"));
+            return Err(AppError::invalid_request("invalid recent job id"));
         }
         let _guard = lock_mutex(&self.write_lock, "recent job store")?;
         let mut jobs = self.read_saved_unlocked()?;
         let before = jobs.len();
         jobs.retain(|job| job.id != id);
         if jobs.len() == before {
-            return Err(AppError::bad_request("recent job not found"));
+            return Err(AppError::bad_request(
+                "This recent job was removed. Reload the list and try again.",
+            ));
         }
         self.write_saved_unlocked(&jobs)
     }

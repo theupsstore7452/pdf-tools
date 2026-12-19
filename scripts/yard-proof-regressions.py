@@ -58,15 +58,20 @@ def run(page, base, directory):
         else route.fulfill(response=route.fetch(url=origin + '/')))
     page.goto(prefix)
     yard = page.get_by_role('button', name=re.compile('Yard Signs'))
+    connector_toggle = page.locator('.yard-connector > summary')
     expect(yard).to_be_visible()
     assert not probes and not jobs
     yard.click()
+    expect(page.get_by_role('button', name='Browse files')).to_be_focused()
+    expect(page.get_by_role('button', name='Retry detection')).to_be_hidden()
+    connector_toggle.click()
     page.get_by_role('button', name='Retry detection').click()
     expect(page.get_by_text('VersaWorks is available.')).to_be_visible()
     page.get_by_role('button', name=re.compile('Extract pages')).click()
     expect(page.get_by_text('VersaWorks is available.')).to_have_count(0)
     assert len(probes) == 2
     yard.click()
+    connector_toggle.click()
     expect(page.get_by_text('VersaWorks is available.')).to_be_visible()
     assert len(probes) == 3 and not jobs
     upload('Browse files', 'pages.pdf', ['Front', 'Back'])
@@ -75,6 +80,7 @@ def run(page, base, directory):
     first = image.evaluate('el => el.href.baseVal')
     page.get_by_role('button', name='Next page').click()
     expect(proof(2)).to_be_visible()
+    expect(page.get_by_text('Page 2 of 2', exact=True)).to_be_visible()
     assert image.evaluate('el => el.href.baseVal') != first
     page.get_by_role('button', name='Previous page').click()
     expect(proof(1)).to_be_visible()
@@ -85,6 +91,8 @@ def run(page, base, directory):
     expect(image).to_have_count(0)
     expect(page.get_by_role('button', name='Download PDF')).to_be_disabled()
     send = page.get_by_role('button', name='Send to VersaWorks')
+    expect(send).to_be_hidden()
+    connector_toggle.click()
     expect(send).to_be_disabled()
     route = '**/api/yard-sign/sources/*/previews'
     page.route(route, lambda req: req.fulfill(status=400, body='Test proof failure'))
@@ -101,7 +109,7 @@ def run(page, base, directory):
     with page.expect_request(lambda req: req.method == 'DELETE' and '/gang-up/sources/' in req.url):
         upload('Replace PDF', 'single.pdf', ['Replacement'])
     expect(proof(1)).to_be_visible()
-    expect(page.get_by_text('Page 1 of 1', exact=True)).to_be_visible()
+    expect(page.get_by_text('Page 1 of 1', exact=True)).to_have_count(0)
     expect(page.get_by_role('button', name='Next page')).to_have_count(0)
     with page.expect_download() as downloaded:
         page.get_by_role('button', name='Download PDF').click()
@@ -120,6 +128,9 @@ def run(page, base, directory):
     page.get_by_role('button', name='Retry detection').click()
     expect(send).to_be_enabled()
     assert len(jobs) == 2 and jobs == exports[1:]
+    page.get_by_role('button', name='Remove PDF', exact=True).click()
+    expect(page.get_by_role('button', name='Browse files')).to_be_visible()
+    expect(page.get_by_role('region', name='Sign proof')).to_have_count(0)
 
 
 if __name__ == '__main__':

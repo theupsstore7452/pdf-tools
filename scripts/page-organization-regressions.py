@@ -199,7 +199,7 @@ class PageChecks(workflows.Workflow):
         self.step('Sheet');self.dropdown('Print sheet size','8.5x11');self.idle()
         layout=self.layouts[-1]
         assert abs(layout['finishedCutSize']['width']-11)<.00001
-        assert abs(layout['finishedCutSize']['height']-7.333333)<.00001
+        assert abs(layout['finishedCutSize']['height']-7.333)<.00001
         self.dropdown('Print sheet size','13x19');self.idle()
         assert abs(self.layouts[-1]['finishedCutSize']['width']-19)<.00001
         self.dropdown('Print sheet size','8.5x11');self.idle()

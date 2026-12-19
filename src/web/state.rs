@@ -204,7 +204,7 @@ impl AppState {
                     .clone()
                     .try_acquire_owned()
                     .map(Arc::new)
-                    .map_err(|_| AppError::unavailable("server is busy; try again later"))
+                    .map_err(|_| AppError::unavailable(crate::error::BUSY_MESSAGE))
             })
             .transpose()
     }
@@ -222,7 +222,7 @@ impl AppState {
                 admission
                     .clone()
                     .try_acquire_owned()
-                    .map_err(|_| AppError::unavailable("server is busy; try again later"))
+                    .map_err(|_| AppError::unavailable(crate::error::BUSY_MESSAGE))
             })
             .transpose()
     }

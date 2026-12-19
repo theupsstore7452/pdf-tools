@@ -94,7 +94,7 @@ async fn prepare_staged_unordered(
             .files
             .into_iter()
             .next()
-            .ok_or_else(|| AppError::bad_request("impose requires source artwork"))?;
+            .ok_or_else(|| AppError::bad_request("Add at least one PDF, PNG, or JPEG file."))?;
         let artwork = gang_up_pdf::StagedArtworkPdf::uploaded_pdf(file);
         let (artwork, normalization) = state
             .run_cpu(operation_permit.clone(), move || {
@@ -119,7 +119,7 @@ async fn prepare_staged_unordered(
     let filename = files
         .first()
         .map(|file| file.filename().to_string())
-        .ok_or_else(|| AppError::bad_request("impose requires source artwork"))?;
+        .ok_or_else(|| AppError::bad_request("Add at least one PDF, PNG, or JPEG file."))?;
     let max_download_bytes = state.max_download_bytes();
     let staging_dir = state.impose_staging_dir();
     let image_progress = progress.clone();
@@ -280,9 +280,15 @@ async fn prepare_staged_pdf(
         let pdfium = state.pdfium();
         let flatten_path = path.clone();
         let flatten_progress = progress.clone();
+        let flatten_name = filename.clone();
         state
             .run_pdfium(operation_permit.clone(), move || {
-                gang_up_export::flatten_annotations_path(&pdfium, &flatten_path, flatten_progress)
+                gang_up_export::flatten_annotations_path(
+                    &pdfium,
+                    &flatten_path,
+                    &flatten_name,
+                    flatten_progress,
+                )
             })
             .await?;
     } else {
@@ -341,7 +347,7 @@ pub(crate) async fn analyze_form(
     progress: Option<ProgressCallback>,
 ) -> AppResult<FileDownload> {
     report(&progress, 25, "Validating source artwork")?;
-    let file = require_one_impose_source(form, "cannot analyze impose source")?;
+    let file = require_one_impose_source(form)?;
     let file = prepare_impose_source(
         state.clone(),
         file,
@@ -405,7 +411,7 @@ async fn prepare_source_form_with_options(
     normalization: gang_up_pdf::OrientationNormalization,
 ) -> AppResult<FileDownload> {
     report(&progress, 25, "Validating source artwork")?;
-    let file = require_one_impose_source(form, "cannot prepare impose source")?;
+    let file = require_one_impose_source(form)?;
     let file = prepare_impose_source(
         state.clone(),
         file,
@@ -554,14 +560,16 @@ fn preview_source_bleed_query(query: Option<&str>) -> AppResult<Option<f64>> {
                     let low = bytes.next().and_then(|b| (b as char).to_digit(16));
                     match (high, low) {
                         (Some(high), Some(low)) => (high * 16 + low) as u8,
-                        _ => return Err(AppError::bad_request("invalid preview query encoding")),
+                        _ => {
+                            return Err(AppError::invalid_request("invalid preview query encoding"))
+                        }
                     }
                 }
                 value => value,
             });
         }
         String::from_utf8(decoded)
-            .map_err(|_| AppError::bad_request("invalid preview query encoding"))
+            .map_err(|_| AppError::invalid_request("invalid preview query encoding"))
     }
     let mut amount = None;
     for field in query
@@ -574,19 +582,19 @@ fn preview_source_bleed_query(query: Option<&str>) -> AppResult<Option<f64>> {
             continue;
         }
         if amount.is_some() {
-            return Err(AppError::bad_request(
+            return Err(AppError::invalid_request(
                 "duplicate sourceBleedOverride query field",
             ));
         }
         amount = Some(
             decode(value)?
                 .parse::<f64>()
-                .map_err(|_| AppError::bad_request("invalid source bleed override"))?,
+                .map_err(|_| AppError::bad_request("Enter the PDF bleed as a number."))?,
         );
     }
     if amount.is_some_and(|amount| !amount.is_finite() || !(0.001..=1.0).contains(&amount)) {
         return Err(AppError::bad_request(
-            "source bleed override must be from 0.001 to 1 inch",
+            "PDF bleed per side must be from 0.001 to 1 inch.",
         ));
     }
     Ok(amount)
@@ -685,8 +693,8 @@ pub(crate) async fn export_pdf_form(
     report(&progress, 25, "Validating impose settings")?;
     let request_json = form.required_field("layoutRequest")?;
     let request: LayoutRequest = serde_json::from_str(request_json)
-        .map_err(|_| AppError::bad_request("layoutRequest is not valid JSON"))?;
-    let file = require_one_impose_source(form, "cannot export impose source")?;
+        .map_err(|_| AppError::invalid_request("layoutRequest is not valid JSON"))?;
+    let file = require_one_impose_source(form)?;
     let file = prepare_impose_source(
         state.clone(),
         file,
@@ -738,7 +746,7 @@ pub(crate) async fn export_pdf_source_form(
 ) -> AppResult<FileDownload> {
     report(&progress, 25, "Loading prepared source PDF")?;
     let request: LayoutRequest = serde_json::from_str(form.required_field("layoutRequest")?)
-        .map_err(|_| AppError::bad_request("layoutRequest is not valid JSON"))?;
+        .map_err(|_| AppError::invalid_request("layoutRequest is not valid JSON"))?;
     let source_id = form.required_field("sourceId")?.to_string();
     let source_store = state.source_session_store();
     let file = state

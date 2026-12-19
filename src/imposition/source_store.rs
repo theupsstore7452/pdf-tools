@@ -16,6 +16,16 @@ use crate::{
 
 const SOURCE_SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 const MAX_SOURCE_SESSIONS: usize = 32;
+/// How long a prepared source must go untouched before it may be evicted to
+/// make room when the store is full. Open tabs renew their sources every 10
+/// minutes (`Lease` in the frontend) and every preview, layout, order and
+/// export request touches the source, so this allows for a missed or throttled
+/// renewal before a source is treated as abandoned by a closed or crashed tab.
+const SOURCE_SESSION_EVICTION_IDLE: Duration = Duration::from_secs(25 * 60);
+const SOURCE_STORE_FULL_MESSAGE: &str =
+    "Too many files are open on this server. Close unused PDF Tools tabs or try again in a few minutes.";
+const SOURCE_UNAVAILABLE_MESSAGE: &str =
+    "This file is no longer open on the server. Add it again to continue.";
 
 #[derive(Clone)]
 pub(crate) struct SourceSessionStore {
@@ -85,11 +95,14 @@ impl SourceSessionStore {
     pub(crate) fn create(&self, file: &UploadFile) -> AppResult<String> {
         let now = Instant::now();
         let mut records = lock_mutex(&self.records, "source session store")?;
-        let expired = take_expired(&mut records, now);
-        if let Err(error) = make_capacity(&mut records) {
-            drop(records);
-            cleanup_expired(expired);
-            return Err(error);
+        let mut expired = take_expired(&mut records, now);
+        match make_capacity(&mut records, now) {
+            Ok(evicted) => expired.extend(evicted),
+            Err(error) => {
+                drop(records);
+                cleanup_expired(expired);
+                return Err(error);
+            }
         }
         let (id, path, temp_path) = match allocate_source_paths(&records, &self.root) {
             Ok(paths) => paths,
@@ -137,11 +150,14 @@ impl SourceSessionStore {
     pub(crate) fn create_from_path(&self, filename: &str, source: &Path) -> AppResult<String> {
         let now = Instant::now();
         let mut records = lock_mutex(&self.records, "source session store")?;
-        let expired = take_expired(&mut records, now);
-        if let Err(error) = make_capacity(&mut records) {
-            drop(records);
-            cleanup_expired(expired);
-            return Err(error);
+        let mut expired = take_expired(&mut records, now);
+        match make_capacity(&mut records, now) {
+            Ok(evicted) => expired.extend(evicted),
+            Err(error) => {
+                drop(records);
+                cleanup_expired(expired);
+                return Err(error);
+            }
         }
         let (id, path, temp_path) = allocate_source_paths(&records, &self.root)?;
         records.insert(
@@ -320,22 +336,16 @@ impl SourceSessionStore {
                 }
                 SourceSessionState::Creating
                 | SourceSessionState::RemovalPending { .. }
-                | SourceSessionState::Removing => Err(AppError::bad_request(
-                    "prepared source PDF was not found or expired",
-                )),
+                | SourceSessionState::Removing => Err(source_unavailable()),
             },
-            None => Err(AppError::bad_request(
-                "prepared source PDF was not found or expired",
-            )),
+            None => Err(source_unavailable()),
         };
         drop(records);
         cleanup_expired(expired);
         let file = result?;
         if !file.path.is_file() {
             mark_removal_pending(&self.records, id, &file.path)?;
-            return Err(AppError::bad_request(
-                "prepared source PDF was not found or expired",
-            ));
+            return Err(source_unavailable());
         }
         Ok(file)
     }
@@ -348,7 +358,7 @@ impl SourceSessionStore {
         let result = records
             .get_mut(id)
             .filter(|record| matches!(record.state, SourceSessionState::Available { .. }))
-            .ok_or_else(|| AppError::bad_request("prepared source PDF was not found or expired"))
+            .ok_or_else(source_unavailable)
             .map(|record| {
                 record.last_used = now;
             });
@@ -397,7 +407,7 @@ fn validate_source_id(id: &str) -> AppResult<()> {
     if valid_identifier(id) {
         Ok(())
     } else {
-        Err(AppError::bad_request("sourceId is invalid"))
+        Err(AppError::invalid_request("sourceId is invalid"))
     }
 }
 
@@ -427,14 +437,41 @@ fn allocate_source_paths(
     ))
 }
 
-fn make_capacity(records: &mut HashMap<String, SourceSessionRecord>) -> AppResult<()> {
-    if records.len() >= MAX_SOURCE_SESSIONS {
-        Err(AppError::unavailable(
-            "prepared source storage is full; try again later",
-        ))
-    } else {
-        Ok(())
+/// Makes room for one more prepared source. When the store is full, the
+/// least-recently-used source that has no active lease and has been idle for
+/// at least [`SOURCE_SESSION_EVICTION_IDLE`] is removed from the index and
+/// returned so its file is cleaned up exactly like an expired one. When every
+/// source was used recently the request is rejected instead.
+fn make_capacity(
+    records: &mut HashMap<String, SourceSessionRecord>,
+    now: Instant,
+) -> AppResult<Vec<(String, SourceSessionRecord)>> {
+    if records.len() < MAX_SOURCE_SESSIONS {
+        return Ok(Vec::new());
     }
+    let candidate = records
+        .iter()
+        .filter(|(_, record)| {
+            matches!(
+                record.state,
+                SourceSessionState::Available { active_leases: 0 }
+            ) && now.saturating_duration_since(record.last_used) >= SOURCE_SESSION_EVICTION_IDLE
+        })
+        .min_by_key(|(_, record)| record.last_used)
+        .map(|(id, _)| id.clone());
+    let Some((id, record)) = candidate.and_then(|id| records.remove(&id).map(|r| (id, r))) else {
+        return Err(AppError::unavailable(SOURCE_STORE_FULL_MESSAGE));
+    };
+    tracing::info!(
+        source_id = id,
+        idle_seconds = now.saturating_duration_since(record.last_used).as_secs(),
+        "evicted the least recently used idle prepared source to make room"
+    );
+    Ok(vec![(id, record)])
+}
+
+fn source_unavailable() -> AppError {
+    AppError::bad_request(SOURCE_UNAVAILABLE_MESSAGE)
 }
 
 fn take_expired(
@@ -501,6 +538,7 @@ fn release_lease(
                 return None;
             };
             *active_leases = remaining;
+            record.last_used = Instant::now();
             None
         }
         SourceSessionState::RemovalPending { active_leases } => {
@@ -606,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn source_session_capacity_never_evicts_a_live_session() {
+    fn source_session_capacity_never_evicts_a_recently_used_session() {
         let store = store();
         let file = UploadFile {
             filename: "source.pdf".to_string(),
@@ -746,6 +784,96 @@ mod tests {
 
         assert!(!path.exists());
         assert!(!store.records.lock().unwrap().contains_key(&id));
+    }
+
+    fn age(store: &SourceSessionStore, id: &str, idle: Duration) {
+        let mut records = store.records.lock().unwrap();
+        records.get_mut(id).unwrap().last_used = Instant::now() - idle;
+    }
+
+    fn source_path(store: &SourceSessionStore, id: &str) -> PathBuf {
+        store.records.lock().unwrap()[id].path.clone()
+    }
+
+    #[test]
+    fn full_store_evicts_the_least_recently_used_idle_source() {
+        let store = store();
+        let ids = (0..MAX_SOURCE_SESSIONS)
+            .map(|_| store.create(&test_file()).unwrap())
+            .collect::<Vec<_>>();
+        let idle = SOURCE_SESSION_EVICTION_IDLE + Duration::from_secs(60);
+        age(&store, &ids[3], idle);
+        age(&store, &ids[7], idle + Duration::from_secs(60));
+        let oldest_path = source_path(&store, &ids[7]);
+
+        let new_id = store.create(&test_file()).unwrap();
+
+        assert!(!oldest_path.exists(), "evicted source file was removed");
+        assert!(!store.records.lock().unwrap().contains_key(&ids[7]));
+        let error = store.load_path(&ids[7]).err().unwrap();
+        assert_eq!(error.client_message(), SOURCE_UNAVAILABLE_MESSAGE);
+        assert!(store.renew(&ids[7]).is_err());
+        assert!(store.load_path(&ids[3]).is_ok(), "only one source evicted");
+        assert!(store.load_path(&new_id).is_ok());
+        assert_eq!(store.records.lock().unwrap().len(), MAX_SOURCE_SESSIONS);
+    }
+
+    #[test]
+    fn full_store_rejects_when_every_source_was_used_recently() {
+        let store = store();
+        let ids = (0..MAX_SOURCE_SESSIONS)
+            .map(|_| store.create(&test_file()).unwrap())
+            .collect::<Vec<_>>();
+        for id in &ids {
+            age(
+                &store,
+                id,
+                SOURCE_SESSION_EVICTION_IDLE - Duration::from_secs(60),
+            );
+        }
+
+        let error = store.create(&test_file()).err().unwrap();
+
+        assert!(matches!(error, AppError::Unavailable(_)));
+        assert_eq!(error.client_message(), SOURCE_STORE_FULL_MESSAGE);
+        for id in &ids {
+            assert!(store.load_path(id).is_ok());
+        }
+    }
+
+    #[test]
+    fn touched_and_leased_sources_survive_eviction() {
+        let store = store();
+        let ids = (0..MAX_SOURCE_SESSIONS)
+            .map(|_| store.create(&test_file()).unwrap())
+            .collect::<Vec<_>>();
+        let idle = SOURCE_SESSION_EVICTION_IDLE + Duration::from_secs(60);
+        for id in &ids {
+            age(&store, id, idle);
+        }
+        // Renewal, a completed request, and an in-flight request all protect
+        // a source; the remaining idle sources are evicted oldest first.
+        store.renew(&ids[0]).unwrap();
+        drop(store.load_path(&ids[1]).unwrap());
+        age(&store, &ids[2], idle + Duration::from_secs(600));
+        let in_flight = store.load_path(&ids[2]).unwrap();
+        age(&store, &ids[2], idle + Duration::from_secs(600));
+        age(&store, &ids[3], idle + Duration::from_secs(300));
+
+        store.create(&test_file()).unwrap();
+
+        let records = store.records.lock().unwrap();
+        assert!(records.contains_key(&ids[0]), "renewed source survives");
+        assert!(
+            records.contains_key(&ids[1]),
+            "recently used source survives"
+        );
+        assert!(records.contains_key(&ids[2]), "leased source survives");
+        assert!(!records.contains_key(&ids[3]), "oldest idle source evicted");
+        drop(records);
+        assert!(in_flight.path.is_file());
+        drop(in_flight);
+        assert!(store.load_path(&ids[2]).is_ok());
     }
 
     fn test_file() -> UploadFile {

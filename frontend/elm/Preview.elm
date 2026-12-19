@@ -1,4 +1,4 @@
-module Preview exposing (crop, view)
+module Preview exposing (view)
 
 import Api.Generated as A
 import Da.Button as Button
@@ -6,6 +6,7 @@ import Dict
 import Html exposing (Html, details, div, h3, p, span, strong, summary, text)
 import Html.Attributes as H
 import Html.Events exposing (onClick, onFocus)
+import Html.Lazy
 import Imposition as I
 import Model exposing (..)
 import Set
@@ -57,19 +58,12 @@ view m =
                                 p [] [ text "Rendering artwork preview…" ]
 
                             Just display ->
-                                let
-                                    l =
-                                        display.layout
-
-                                    sheet =
-                                        l.parentSheetSize
-                                in
-                                S.svg [ SA.class "sheet-svg", SA.viewBox ("-0.3 -0.3 " ++ f (sheet.width + 0.6) ++ " " ++ f (sheet.height + 0.6)), H.attribute "role" "group", H.attribute "aria-label" "Production sheet" ]
-                                    (S.rect [ SA.class "sheet-paper", SA.x "0", SA.y "0", SA.width (f sheet.width), SA.height (f sheet.height), SA.fill "white" ] []
-                                        :: (List.map (placement True m display) l.placements ++ [ guides m display ])
-                                    )
+                                -- Lazy: typing in unrelated fields or dragging in the organizer
+                                -- does not rebuild the sheet.
+                                Html.Lazy.lazy4 sheetSvg display m.selectedImpression m.previewGuides (m.busy || not m.layoutReady || m.previewLoading)
                         ]
                     ]
+                , artworkOptions m
                 , if m.previewLoading then
                     p [ H.class "preview-cache-status", H.attribute "role" "status" ] [ text "Updating preview…" ]
 
@@ -268,7 +262,7 @@ duplexProof m =
                         , S.svg [ SA.class "duplex-proof-image", SA.viewBox ("0 0 " ++ f size.width ++ " " ++ f size.height), H.attribute "role" "img", H.attribute "aria-label" (label ++ " after cutting") ]
                             [ S.rect [ SA.width (f size.width), SA.height (f size.height), SA.fill "white" ] []
                             , S.g [ SA.transform ("translate(" ++ f (size.width / 2) ++ " " ++ f (size.height / 2) ++ ") rotate(" ++ String.fromInt turn ++ ") translate(" ++ f -(cut.x + cut.width / 2) ++ " " ++ f -(cut.y + cut.height / 2) ++ ")") ]
-                                [ placement False m side selected ]
+                                [ placement False (sheetState m) side selected ]
                             ]
                         ]
             in
@@ -276,7 +270,7 @@ duplexProof m =
                 text ""
 
             else
-                details [ H.class "duplex-proof", H.attribute "open" "" ]
+                details [ H.class "duplex-proof" ]
                     [ summary [] [ text "Check finished front & back" ]
                     , div [ H.class "duplex-proof-content" ]
                         [ div [ H.class "duplex-proof-copy" ]
@@ -367,8 +361,8 @@ sourceImage plan artwork =
     ( image, "rotate(" ++ String.fromInt rotation ++ " " ++ f cx ++ " " ++ f cy ++ ")" )
 
 
-guides : Model -> Display -> Html Msg
-guides m display =
+guides : SheetState -> Display -> Html Msg
+guides s display =
     let
         sheet =
             display.layout.parentSheetSize
@@ -395,7 +389,7 @@ guides m display =
 
         selected =
             display.layout.placements
-                |> List.filter (\item -> m.selectedImpression == Just item.index && I.pageNumber display.layout display.sheet display.back item.index /= Nothing)
+                |> List.filter (\item -> s.selected == Just item.index && I.pageNumber display.layout display.sheet display.back item.index /= Nothing)
                 |> List.concatMap
                     (\item ->
                         [ S.rect (rect "piece-selection-halo preview-guide" (finishedCut display item)) []
@@ -442,7 +436,7 @@ guides m display =
                 |> List.concat
     in
     S.g [ SA.class "sheet-guides", H.attribute "aria-hidden" "true" ]
-        ((if m.previewGuides then
+        ((if s.guides then
             bleeds ++ List.concatMap (outlined S.line "piece-cut-path") (horizontal ++ vertical)
 
           else
@@ -512,8 +506,8 @@ finishedCut display item =
     cut
 
 
-placement : Bool -> Model -> Display -> A.PiecePlacement -> Html Msg
-placement interactive m display item =
+placement : Bool -> SheetState -> Display -> A.PiecePlacement -> Html Msg
+placement interactive s display item =
     let
         l =
             display.layout
@@ -579,7 +573,7 @@ placement interactive m display item =
                 , SA.class "sheet-item"
                 , H.attribute "data-impression-index" (String.fromInt item.index)
                 , H.attribute "data-selected"
-                    (if m.selectedImpression == Just item.index then
+                    (if s.selected == Just item.index then
                         "true"
 
                      else
@@ -589,13 +583,19 @@ placement interactive m display item =
                 , onFocus (SelectImpression item.index (Maybe.withDefault 1 page))
                 , H.attribute "data-artwork-page" (String.fromInt (Maybe.withDefault 1 page))
                 , H.attribute "data-artwork-disabled"
-                    (if m.busy || not m.layoutReady || m.previewLoading then
+                    (if s.disabled then
                         "true"
 
                      else
                         "false"
                     )
-                , H.attribute "tabindex" "0"
+                , H.attribute "tabindex"
+                    (if rovingIndex s display == Just item.index then
+                        "0"
+
+                     else
+                        "-1"
+                    )
                 , H.attribute "role" "button"
                 , H.attribute "aria-label" ("Page " ++ String.fromInt (Maybe.withDefault 1 page) ++ " artwork actions")
                 , H.attribute "aria-haspopup" "menu"
@@ -611,45 +611,98 @@ placement interactive m display item =
                         S.rect (rect "" cut ++ [ SA.fill "#eef1f2" ]) []
 
                     Just src ->
-                        S.g [ SA.transform ("rotate(" ++ String.fromInt rotation ++ " " ++ f cx ++ " " ++ f cy ++ ")") ] [ S.image (rect "piece-artwork" image ++ [ SA.xlinkHref src, SA.preserveAspectRatio "none", SA.transform sourceTransform ]) [] ]
+                        S.g [ SA.transform ("rotate(" ++ String.fromInt rotation ++ " " ++ f cx ++ " " ++ f cy ++ ")") ] [ S.image (rect "piece-artwork" image ++ [ H.attribute "href" src, SA.preserveAspectRatio "none", SA.transform sourceTransform ]) [] ]
                 ]
             , S.rect (rect "piece-hit-area" cut ++ [ SA.fill "transparent", H.attribute "vector-effect" "non-scaling-stroke" ]) []
             ]
 
 
-crop : Model -> A.ArtworkFit -> Html Msg
-crop m fit =
+{-| The one sheet piece in the tab order: the selected piece when it is on the
+shown side, otherwise the first piece. Arrow keys move between pieces.
+-}
+rovingIndex : SheetState -> Display -> Maybe Int
+rovingIndex s display =
     let
-        page =
-            m.selectedPage
-
-        plan =
-            m.layout |> Maybe.andThen (\l -> List.filter (\p -> p.pageNumber == page) l.pagePlans |> List.head)
-
-        size =
-            Maybe.map .finishedCutSize plan |> Maybe.withDefault m.request.finishedCutSize
-
-        url =
-            m.display |> Maybe.andThen (\d -> Dict.get page d.urls)
-
-        artwork0 =
-            Maybe.map .artwork plan |> Maybe.withDefault { x = 0, y = 0, width = size.width, height = size.height }
-
-        ( artwork, sourceTransform ) =
-            sourceImage plan artwork0
-
-        travel =
-            Maybe.map .positionTravel plan |> Maybe.withDefault { x = 0, y = 0 }
+        shown =
+            display.layout.placements
+                |> List.filter (\item -> I.pageNumber display.layout display.sheet display.back item.index /= Nothing)
+                |> List.map .index
     in
-    div [ H.class "elm-crop-editor", H.attribute "data-crop-x" (f fit.position.x), H.attribute "data-crop-y" (f fit.position.y), H.attribute "data-travel-x" (f travel.x), H.attribute "data-travel-y" (f travel.y), H.attribute "data-cut-width" (f size.width), H.attribute "data-cut-height" (f size.height), H.attribute "aria-label" "Drag artwork to position the crop" ]
-        [ S.svg [ SA.viewBox ("0 0 " ++ f size.width ++ " " ++ f size.height), SA.width "100%", SA.height "100%" ]
-            [ S.rect [ SA.width (f size.width), SA.height (f size.height), SA.fill "white" ] []
-            , case url of
-                Just src ->
-                    S.image (rect "" artwork ++ [ SA.xlinkHref src, SA.preserveAspectRatio "none", SA.transform sourceTransform ]) []
+    case s.selected of
+        Just index ->
+            if List.member index shown then
+                Just index
+
+            else
+                List.head shown
+
+        Nothing ->
+            List.head shown
+
+
+{-| A visible way to open the selected piece's artwork menu, for touch screens
+where a long press does not open a context menu.
+-}
+artworkOptions : Model -> Html Msg
+artworkOptions m =
+    case ( m.display, m.selectedImpression ) of
+        ( Just display, Just index ) ->
+            case
+                display.layout.placements
+                    |> List.filter (\item -> item.index == index)
+                    |> List.head
+                    |> Maybe.andThen (\item -> I.pageNumber display.layout display.sheet display.back item.index)
+            of
+                Just page ->
+                    Button.view
+                        [ H.id "artwork-options"
+                        , H.attribute "aria-haspopup" "menu"
+                        , H.attribute "aria-controls" "artwork-context-menu"
+                        , H.attribute "data-artwork-page" (String.fromInt page)
+                        , H.attribute "data-impression-index" (String.fromInt index)
+                        , H.attribute "data-artwork-disabled"
+                            (if m.busy || not m.layoutReady || m.previewLoading then
+                                "true"
+
+                             else
+                                "false"
+                            )
+                        ]
+                        { variant = Button.Secondary, disabled = m.busy, busy = False, className = "artwork-options" }
+                        ("Rotate page " ++ String.fromInt page)
+                        NoOp
 
                 Nothing ->
-                    S.g [] []
-            , S.rect [ SA.width (f size.width), SA.height (f size.height), SA.fill "none", SA.stroke "#2d6f7f", SA.strokeWidth "0.03" ] []
-            ]
-        ]
+                    text ""
+
+        _ ->
+            text ""
+
+
+{-| What the sheet drawing depends on besides its layout and images.
+-}
+type alias SheetState =
+    { selected : Maybe Int, guides : Bool, disabled : Bool }
+
+
+sheetState : Model -> SheetState
+sheetState m =
+    { selected = m.selectedImpression, guides = m.previewGuides, disabled = m.busy || not m.layoutReady || m.previewLoading }
+
+
+sheetSvg : Display -> Maybe Int -> Bool -> Bool -> Html Msg
+sheetSvg display selected showGuides disabled =
+    let
+        s =
+            { selected = selected, guides = showGuides, disabled = disabled }
+
+        l =
+            display.layout
+
+        sheet =
+            l.parentSheetSize
+    in
+    S.svg [ SA.class "sheet-svg", SA.viewBox ("-0.3 -0.3 " ++ f (sheet.width + 0.6) ++ " " ++ f (sheet.height + 0.6)), H.attribute "role" "group", H.attribute "aria-label" "Production sheet" ]
+        (S.rect [ SA.class "sheet-paper", SA.x "0", SA.y "0", SA.width (f sheet.width), SA.height (f sheet.height), SA.fill "white" ] []
+            :: (List.map (placement True s display) l.placements ++ [ guides s display ])
+        )

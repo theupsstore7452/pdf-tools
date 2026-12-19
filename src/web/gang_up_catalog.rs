@@ -123,11 +123,11 @@ fn validate_optional_name(value: Option<&str>, label: &str) -> AppResult<()> {
 fn validate_name(value: &str, label: &str) -> AppResult<()> {
     let value = value.trim();
     if value.is_empty() {
-        return Err(AppError::bad_request(format!("{label} is required")));
+        return Err(AppError::bad_request(format!("Enter a {label}.")));
     }
     if value.len() > MAX_NAME_BYTES || value.chars().any(char::is_control) {
         return Err(AppError::bad_request(format!(
-            "{label} must be at most {MAX_NAME_BYTES} bytes without control characters"
+            "The {label} is too long. Use at most {MAX_NAME_BYTES} characters."
         )));
     }
     Ok(())

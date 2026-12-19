@@ -12,7 +12,7 @@ pub(crate) fn validate_preset_input(input: &PresetInput) -> AppResult<()> {
         .is_some_and(|b| !b.is_finite() || !(0.001..=1.0).contains(&b))
     {
         return Err(AppError::bad_request(
-            "preset source bleed override must be from 0.001 to 1 inch",
+            "PDF bleed per side must be from 0.001 to 1 inch.",
         ));
     }
     if input.artwork_fit.is_some_and(|fit| {
@@ -22,18 +22,18 @@ pub(crate) fn validate_preset_input(input: &PresetInput) -> AppResult<()> {
             || !(0.0..=1.0).contains(&fit.position.y)
     }) {
         return Err(AppError::bad_request(
-            "preset crop positions must be from 0 to 1",
+            "The crop position must stay inside the artwork. Reset the crop and try again.",
         ));
     }
     validate_name(&input.name, "preset name")?;
-    validate_size(input.finished_cut_size, "preset finished cut size")?;
-    validate_size(input.parent_sheet_size, "preset parent sheet size")?;
+    validate_size(input.finished_cut_size, "preset finished size")?;
+    validate_size(input.parent_sheet_size, "preset print sheet size")?;
     if matches!(input.bleed_handling, BleedOption::ScaleToBleed)
         && (!input.created_bleed_amount.is_finite()
             || !(0.001..=1.0).contains(&input.created_bleed_amount))
     {
         return Err(AppError::bad_request(
-            "preset created bleed amount must be from 0.001 to 1 inch",
+            "Added bleed must be from 0.001 to 1 inch.",
         ));
     }
     if !input.gutter.horizontal.is_finite()
@@ -44,19 +44,19 @@ pub(crate) fn validate_preset_input(input: &PresetInput) -> AppResult<()> {
         || input.gutter.vertical > 100.0
     {
         return Err(AppError::bad_request(
-            "preset gutters must be finite values from 0 to 100 inches",
+            "Gutters must be from 0 to 100 inches.",
         ));
     }
     match (input.layout_preference, input.manual) {
         (LayoutMode::Manual, Some(manual)) => gang_up_layout::validate_manual_layout(manual)?,
         (LayoutMode::Manual, None) => {
-            return Err(AppError::bad_request(
+            return Err(AppError::invalid_request(
                 "manual presets must include columns, rows, and rotation",
             ));
         }
         (LayoutMode::Auto | LayoutMode::MaxPieces, None) => {}
         (LayoutMode::Auto | LayoutMode::MaxPieces, Some(_)) => {
-            return Err(AppError::bad_request(
+            return Err(AppError::invalid_request(
                 "preset custom grid settings require manual layout mode",
             ));
         }
@@ -64,12 +64,12 @@ pub(crate) fn validate_preset_input(input: &PresetInput) -> AppResult<()> {
     match (input.sides, input.duplex.as_ref()) {
         (super::model::Sides::Single, None) | (super::model::Sides::Double, Some(_)) => {}
         (super::model::Sides::Single, Some(_)) => {
-            return Err(AppError::bad_request(
+            return Err(AppError::invalid_request(
                 "single-sided presets cannot include duplex settings",
             ));
         }
         (super::model::Sides::Double, None) => {
-            return Err(AppError::bad_request(
+            return Err(AppError::invalid_request(
                 "double-sided presets require duplex settings",
             ));
         }
@@ -84,7 +84,7 @@ fn validate_size(size: SizeInches, label: &str) -> AppResult<()> {
         || !(0.01..=100.0).contains(&size.height)
     {
         return Err(AppError::bad_request(format!(
-            "{label} must be from 0.01 to 100 inches in each direction"
+            "The {label} must be from 0.01 to 100 inches wide and tall."
         )));
     }
     Ok(())
@@ -100,11 +100,11 @@ fn validate_optional_name(value: Option<&str>, label: &str) -> AppResult<()> {
 fn validate_name(value: &str, label: &str) -> AppResult<()> {
     let value = value.trim();
     if value.is_empty() {
-        return Err(AppError::bad_request(format!("{label} is required")));
+        return Err(AppError::bad_request(format!("Enter a {label}.")));
     }
     if value.len() > MAX_NAME_BYTES || value.chars().any(char::is_control) {
         return Err(AppError::bad_request(format!(
-            "{label} must be at most {MAX_NAME_BYTES} bytes without control characters"
+            "The {label} is too long. Use at most {MAX_NAME_BYTES} characters."
         )));
     }
     Ok(())

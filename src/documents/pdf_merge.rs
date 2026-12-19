@@ -15,7 +15,7 @@ pub(crate) fn merge_pdfs(
     progress: Option<ProgressCallback>,
 ) -> AppResult<Vec<u8>> {
     if files.is_empty() {
-        return Err(AppError::bad_request("no documents to merge"));
+        return Err(AppError::bad_request("Add at least one PDF to combine."));
     }
 
     let file_count = files.len();
@@ -23,9 +23,7 @@ pub(crate) fn merge_pdfs(
     let mut total_pages = 0usize;
 
     for (index, file) in files.into_iter().enumerate() {
-        let document = pdf_io::load_pdf(pdfium, file.bytes).map_err(|error| {
-            AppError::bad_request_cause(format!("could not read `{}`", file.filename), error)
-        })?;
+        let document = pdf_io::load_pdf(pdfium, file.bytes, Some(&file.filename))?;
         append_document(&mut merged, &document, &file.filename, &mut total_pages)?;
 
         let completed = index + 1;
@@ -49,16 +47,14 @@ pub(crate) fn merge_staged_pdfs(
     progress: Option<ProgressCallback>,
 ) -> AppResult<Vec<u8>> {
     if files.is_empty() {
-        return Err(AppError::bad_request("no documents to merge"));
+        return Err(AppError::bad_request("Add at least one PDF to combine."));
     }
 
     let mut merged = pdf_io::create_pdf(pdfium, "merged")?;
     let mut total_pages = 0usize;
 
     for (index, file) in files.iter().enumerate() {
-        let document = pdf_io::load_pdf_path(pdfium, file.path()).map_err(|error| {
-            AppError::bad_request_cause(format!("could not read `{}`", file.filename()), error)
-        })?;
+        let document = pdf_io::load_pdf_path(pdfium, file.path(), Some(file.filename()))?;
         append_document(&mut merged, &document, file.filename(), &mut total_pages)?;
 
         let completed = index + 1;
@@ -80,15 +76,16 @@ fn append_document(
     total_pages: &mut usize,
 ) -> AppResult<()> {
     if document.pages().is_empty() {
-        return Err(AppError::bad_request("cannot merge a PDF with no pages"));
+        return Err(AppError::bad_request(format!(
+            "{} has no pages. Remove it and try again.",
+            crate::error::file_label(filename)
+        )));
     }
     *total_pages = total_pages
         .checked_add(document.pages().len() as usize)
-        .ok_or_else(|| AppError::payload_too_large("source PDFs contain too many pages"))?;
+        .ok_or_else(|| AppError::payload_too_large(super::too_many_source_pages()))?;
     if *total_pages > MAX_SOURCE_PDF_PAGES {
-        return Err(AppError::payload_too_large(format!(
-            "source PDFs are limited to {MAX_SOURCE_PDF_PAGES} total pages"
-        )));
+        return Err(AppError::payload_too_large(super::too_many_source_pages()));
     }
     merged
         .pages_mut()

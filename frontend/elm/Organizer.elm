@@ -6,10 +6,12 @@ import Da.Field as Field
 import Da.Reorderable as Reorderable
 import Dict
 import File
+import FileName
 import Html exposing (Html, details, div, form, h1, img, p, section, span, summary, text)
 import Html.Attributes exposing (alt, attribute, class, classList, disabled, draggable, id, src, tabindex, title, type_)
-import Html.Events exposing (onClick, onSubmit)
+import Html.Events exposing (on, onClick, onSubmit)
 import Imposition as I
+import Json.Decode as D
 import Model exposing (..)
 
 
@@ -161,6 +163,9 @@ view m =
                         )
                     , attribute "aria-label" ("Select " ++ label)
                     , onClick (PageSelected page)
+
+                    -- Not a separate tab stop: focusing the row selects its page.
+                    , tabindex -1
                     , disabled m.busy
                     ]
                     [ span [ class "page-position" ] [ text ("Position " ++ String.fromInt position) ]
@@ -172,7 +177,7 @@ view m =
                             Nothing ->
                                 div [ class "page-thumbnail-placeholder" ] [ text ("Page " ++ String.fromInt sourcePage) ]
                         ]
-                    , span [ class "page-origin", title filename ] [ text filename ]
+                    , span [ class "page-origin middle-truncate", title filename ] (FileName.parts filename)
                     , span [ class "page-source-number" ] [ text ("Original page " ++ String.fromInt sourcePage) ]
                     ]
             }
@@ -209,9 +214,11 @@ view m =
 
               else
                 text ""
-            , Reorderable.view []
-                { id = "organized-pages", label = "Page order", moveUp = "Move earlier", moveDown = "Move later" }
-                { items = List.map item (visible m), state = m.pageOrderState, disabled = m.busy, onChange = PageOrderChanged }
+            , div [ class "organized-pages-frame", on "focusin" rowFocus ]
+                [ Reorderable.view []
+                    { id = "organized-pages", label = "Page order", moveUp = "Move earlier", moveDown = "Move later" }
+                    { items = List.map item (visible m), state = m.pageOrderState, disabled = m.busy, onChange = PageOrderChanged }
+                ]
             ]
         , div [ class "page-organizer-footer" ]
             [ div [ class "page-organizer-pagination" ]
@@ -225,3 +232,24 @@ view m =
                 ]
             ]
         ]
+
+
+{-| A focused page row selects its page, so the row is the page's one keyboard
+stop for selection; its move buttons keep their own.
+-}
+rowFocus : D.Decoder Msg
+rowFocus =
+    D.at [ "target", "id" ] D.string
+        |> D.andThen
+            (\target ->
+                case String.toInt (String.dropLeft (String.length "organized-pages-item-") target) of
+                    Just page ->
+                        if String.startsWith "organized-pages-item-" target then
+                            D.succeed (PageSelected page)
+
+                        else
+                            D.fail "Not a page row"
+
+                    Nothing ->
+                        D.fail "Not a page row"
+            )
