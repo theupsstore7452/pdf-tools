@@ -1860,9 +1860,11 @@ body:has(.elm-shell),
     padding-block: var(--space-2);
   }
 
+  /* One line at 44px: a wrapped label would grow the footer on the Review step. */
   .setup-continue-button,
   .setup-download-button {
     min-height: 44px;
+    white-space: nowrap;
   }
 }
 
